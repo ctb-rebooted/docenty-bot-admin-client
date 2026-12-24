@@ -1,0 +1,169 @@
+# Docenty Bot Admin Client
+
+docenty.ai 계정으로 내 챗봇의 **스킬·지식·설정·분석**을 자연어(Claude)·명령어(CLI)로
+관리하는 관리자 클라이언트입니다. 본인 계정 토큰만 사용하며, 운영자 마스터키나 DB 접근
+코드는 들어있지 않습니다(다른 워크스페이스 데이터엔 접근 불가).
+
+## 빠른 시작 — 설치 방법 2가지
+
+> 먼저 브라우저에서 **https://www.docenty.ai** 에 로그인해 두세요(워크스페이스 Owner·Manager 계정).
+> 설치 중 열리는 로그인 창도 같은 주소(www.docenty.ai)입니다.
+
+### ⒜ 비개발자: 더블클릭 설치 (권장)
+
+받은 zip 의 압축을 풀고, **본인 OS 의 런처를 더블클릭**하세요:
+
+- **macOS** — `setup-user.command` 더블클릭
+- **Windows** — `setup-user.bat` 더블클릭
+- **Linux** — 터미널에서 `bash setup-user.command`
+
+자동으로 ① 가상환경 생성 → ② 설치 → ③ 브라우저에서 docenty 로그인 →
+④ Claude Desktop 자동 등록까지 끝납니다. 끝나면 **Claude Desktop 을 완전히 종료 후
+재시작**하세요. (단계별 안내: `SETUP.md`)
+
+### ⒝ Claude Code 사용자: 플러그인 설치
+
+Claude Code 에서 마켓플레이스를 한 번 추가하고 플러그인을 설치합니다:
+
+```
+/plugin marketplace add ctb-rebooted/docenty-bot-admin-client
+/plugin install docenty-bot-admin@docenty
+```
+
+새 버전을 자동으로 받으려면 `/plugin` → Marketplaces 에서 `docenty` 의 자동 업데이트를 켜세요.
+
+MCP 서버가 `uv`(https://docs.astral.sh/uv/)로 기동됩니다(최초 실행 시 의존성과
+Python 3.13 을 자동으로 받습니다). 토큰은 최초 도구 사용 시 브라우저 로그인으로 발급됩니다.
+
+## 지원 OS · 사전 준비물
+
+| OS | 더블클릭 런처 | 필요 |
+|----|--------------|------|
+| macOS | `setup-user.command` | Python 3.x · Claude Desktop |
+| Windows | `setup-user.bat` | Python 3.x · Claude Desktop |
+| Linux | `bash setup-user.command` | Python 3.x |
+
+- 공통: **docenty.ai 계정**(워크스페이스 Owner/Manager 권한).
+- 플러그인(⒝) 경로만: **uv**.
+- 자격증명은 설치 중 브라우저 로그인으로 발급되며, 설정 파일·저장소엔 토큰을 넣지 않습니다.
+
+## 이 도구로 할 수 있는 것 (기능 개요)
+
+로그인 한 번으로 MCP(자연어)·CLI 가 동시에 열립니다. 도구는 총 **65종**:
+
+- **봇** — 목록·프로필·설정·설치정보·통계 조회 / 프로필·설정 변경
+- **스킬** — 목록·상세 조회 / 생성·수정·안내문 변경·켜고끄기·워크플로 설정
+- **지식** — 문서·항목·버전·검색 조회 / 문서 추가(ingest)·수정·버전 롤백·공개 범위(고객용/직원용) 설정
+- **퀵버튼** — 목록 조회 / 생성·수정·켜고끄기·삭제
+- **미리보기(테스트)** — 세션·메시지 조회 / 세션 생성·메시지 전송·삭제
+- **검증(RAG)** — 검증런 목록·상세 조회 / 생성·실행
+- **분석** — 대화량·미해결 질문·수요(product_demand)·VOC·채팅 내보내기
+- **워크스페이스** — 구독·사용량·소스·인입작업 조회
+
+조회 도구는 바로 실행되고, **변경 도구는 전부 "확인(confirmation) 단계"를 거쳐야 적용**됩니다(실수 방지).
+
+## 데이터 처리 및 전송 (보안 고지)
+
+로컬에서 실행되며, 사용자의 docenty.ai 토큰으로 docenty.ai 서비스에만 요청을 보냅니다
+(봇·스킬·지식 조회/수정). 제3자 서버로 데이터를 보내지 않습니다.
+
+- 전송 대상: DCTY_FE_BASE (기본 https://www.docenty.ai)
+- 토큰 저장: ~/.docenty-bot-admin/token (로컬 파일)
+- 감사 로그: 실행 디렉터리의 dcty_mcp_audit.log (로컬)
+
+## Claude 디렉터리(마켓스토어) 상태
+
+지금은 **사내 배포**로 씁니다 — 위 ⒜ zip 더블클릭, 또는 ⒝ 플러그인 레포(`ctb-rebooted/docenty-bot-admin-client`).
+Claude **공식 디렉터리** 공개 등록은 준비 중입니다(공개 후 검색·원클릭 설치 예정).
+
+---
+
+아래는 **개발자·고급 사용자용** 참고입니다(소스 직접 실행·CLI·HTTP·SDK).
+
+## 고급: 소스에서 직접 설치
+
+```bash
+pip install -e ".[cli,http,mcp]"
+```
+
+## 로그인 & 인증
+
+docenty.ai 계정 토큰을 환경 변수로 설정하거나 `--token` 옵션으로 전달합니다.
+
+```bash
+export DCTY_USER_TOKEN="<your-token>"
+```
+
+## CLI 사용
+
+```bash
+dcty-admin bots                            # 내 봇 목록
+dcty-admin skills <bot_uid>                # 봇 스킬 목록
+dcty-admin skill-set <bot_uid> <skill_uid> --instructions "새 안내문"  # dry-run
+dcty-admin skill-set <bot_uid> <skill_uid> --instructions "새 안내문" --apply
+dcty-admin answer <bot_uid> "질문"         # 실제 RAG 답변 확인
+dcty-admin knowledge sources <bot_uid>    # 지식 문서 목록
+dcty-admin knowledge search <bot_uid> "검색어"
+```
+
+모든 명령에 `--json` 플래그를 추가하면 JSON 출력을 받을 수 있습니다.
+
+## HTTP API 서버 (self-hosted)
+
+user-token만 받습니다. 운영자 환경 변수가 있으면 시작을 거부합니다.
+
+```bash
+dcty-admin serve --port 8787
+# 또는
+python -m uvicorn adapters.http_api:create_app --factory --port 8787
+```
+
+### 주요 엔드포인트
+
+| 메서드 | 경로 | 설명 |
+|--------|------|------|
+| GET | `/v1/bots` | 내 봇 목록 |
+| GET | `/v1/bots/{bot_uid}/skills` | 스킬 목록 |
+| PATCH | `/v1/bots/{bot_uid}/skills/{skill_uid}` | 스킬 수정 |
+| GET | `/v1/bots/{bot_uid}/knowledge/sources` | 지식 문서 목록 |
+| GET | `/v1/bots/{bot_uid}/knowledge/search?q=...` | 지식 검색 |
+
+모든 요청에 `Authorization: Bearer <token>` 헤더가 필요합니다.
+
+## MCP 어댑터
+
+Claude Desktop 등 MCP 클라이언트와 연동합니다.
+
+```json
+{
+  "mcpServers": {
+    "docenty-bot-admin": {
+      "command": "python",
+      "args": ["-m", "adapters.mcp_server"],
+      "env": { "DCTY_USER_TOKEN": "<your-token>" }
+    }
+  }
+}
+```
+
+## Python SDK
+
+```python
+import core
+from core.audit import file_sink
+
+ctx = core.build_context(
+    user_token="<your-token>",
+    backend="fe",
+    audit_sink=file_sink("audit.log"),
+)
+
+import asyncio
+bots = asyncio.run(core.operations.list_my_bots(ctx))
+print(bots)
+```
+
+## 라이선스
+
+독점(Proprietary) — LICENSE 파일 참고. Docenty 계정 보유자의 워크스페이스 관리
+용도로만 사용할 수 있으며, 서면 허가 없는 재배포를 금지합니다.

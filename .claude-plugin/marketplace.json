@@ -1,0 +1,15 @@
+{
+  "name": "docenty",
+  "owner": {
+    "name": "Docenty",
+    "url": "https://www.docenty.ai"
+  },
+  "description": "Docenty 공식 Claude 플러그인",
+  "plugins": [
+    {
+      "name": "docenty-bot-admin",
+      "source": "./",
+      "description": "Docenty 챗봇 관리 — 봇·스킬·지식을 자연어로 관리하는 관리자 MCP 서버"
+    }
+  ]
+}
