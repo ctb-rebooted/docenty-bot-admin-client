@@ -42,7 +42,7 @@ ALF 를 쓰던 고객이 우리 쪽으로 넘어올 때, 그 고객의 지식을
   조항과 부딪히는 면이 가장 넓다.
 - **채널톡 Open API(`api.channel.io`) 로 상담 대화를 긁어오는 것.** 그 키는 읽기 전용
   구분이 없어 같은 자격증명으로 삭제까지 된다. 이 모듈은 Documents 키만 받는다.
-- **키 저장.** 호출 인자로만 받고 디스크·환경변수에 쓰지 않으며 감사 로그에도 남기지 않는다.
+- **키 저장.** MCP는 OS 자격 증명 저장소에서 키를 읽는다. 이 모듈은 키를 저장하거나 기록하지 않는다.
 - **ALF 프롬프트·파라미터 추출.** 채널톡 약관이 명시 금지한다.
 - **쓰기.** Documents API 에 POST/PATCH/PUT/DELETE 가 있지만 구현하지 않는다. 고객
   스페이스를 건드릴 표면을 아예 두지 않는다(테스트가 쓰기 동사 등장을 막는다).
@@ -66,7 +66,7 @@ import httpx
 
 from core.errors import BackendError, PrincipalError, ValidationError
 
-DOC_API_BASE = os.getenv("CHANNELTALK_DOC_API_BASE", "https://document-api.channel.io")
+DOC_API_BASE = "https://document-api.channel.io"
 
 
 def _env_float(name: str, default: float) -> float:
@@ -190,9 +190,12 @@ class DocumentsClient:
                 "'스페이스 설정 > 연동 > API 인증 키 관리' 에서 발급해야 하고, "
                 "'도큐먼트 수정' 권한이 있는 멤버만 발급할 수 있습니다."
             )
+        configured = base_url or os.getenv("CHANNELTALK_DOC_API_BASE", DOC_API_BASE)
+        if configured.rstrip("/") != DOC_API_BASE:
+            raise ValidationError("채널톡 인증은 https://document-api.channel.io 에서만 사용할 수 있습니다.")
         token = base64.b64encode(f"{access_key}:{access_secret}".encode()).decode()
         self._auth = f"Basic {token}"
-        self.base_url = (base_url or DOC_API_BASE).rstrip("/")
+        self.base_url = DOC_API_BASE
         self.timeout = timeout
 
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict:
@@ -224,35 +227,20 @@ class DocumentsClient:
                         await asyncio.sleep(wait)
                     continue
                 if r.status_code == 400:
-                    # 가장 흔한 원인이 required 파라미터 누락이다. 일반 메시지로 묻으면
-                    # 호출자가 무엇이 빠졌는지 알 수 없다.
-                    raise BackendError(
-                        f"채널톡이 요청을 거부했습니다(400): GET {path} params={sorted(clean)}. "
-                        f"응답: {r.text[:200]}"
-                    )
-                if r.status_code == 404:
-                    raise BackendError(
-                        f"채널톡 Documents API 경로를 찾을 수 없습니다(404): GET {path}. "
-                        "스펙이 바뀌었을 수 있습니다."
-                    )
-                if r.status_code >= 400:
-                    raise BackendError(
-                        f"채널톡 Documents API 오류 GET {path} -> {r.status_code}: {r.text[:200]}"
-                    )
+                    raise BackendError(f"채널톡 요청 거절 (HTTP 400), 전달한 항목 {sorted(clean)}")
+                if not 200 <= r.status_code < 300:
+                    raise BackendError(f"채널톡 Documents API 요청 실패 (HTTP {r.status_code})")
                 try:
                     return r.json()
-                except ValueError as exc:
-                    head = (r.text or "").strip()[:120].replace("\n", " ")
-                    raise BackendError(
-                        f"채널톡이 JSON 이 아닌 응답을 반환했습니다 (GET {path} -> {r.status_code}): {head}"
-                    ) from exc
+                except ValueError:
+                    raise BackendError(f"채널톡이 JSON 이 아닌 응답을 반환했습니다 (HTTP {r.status_code})") from None
         # 마지막 상태를 싣는다. 이게 없으면 '레이트리밋이라 잠시 뒤 재시도' 와 '채널톡 장애' 가
         # 같은 문장으로 보여 운영자가 원인을 못 가린다(실측).
         why = f"마지막 응답 {last_status}" if last_status else f"네트워크 오류({type(last_exc).__name__})"
         hint = " 레이트리밋(429)입니다 — 잠시 뒤 다시 시도하세요." if last_status == 429 else ""
         raise BackendError(
             f"채널톡 Documents API 에 {_MAX_RETRY}회 시도 모두 실패했습니다 (GET {path}). {why}.{hint}"
-        ) from last_exc
+        ) from None
 
     async def space(self) -> dict:
         """스페이스 정보. 키 유효성 확인과 **언어 유도**에 쓴다."""
@@ -917,7 +905,9 @@ def _normalize_faq_row(raw: dict) -> dict:
 def parse_faq_jsonl(text: str) -> tuple[list[dict], list[str]]:
     rows: list[dict] = []
     problems: list[str] = []
-    for n, line in enumerate(text.splitlines(), start=1):
+    for n, line in enumerate(io.StringIO(text), start=1):
+        if n > MAX_FAQ_ROWS:
+            raise ValidationError("FAQ 행 수가 허용 범위를 초과했습니다.")
         line = line.strip()
         if not line:
             continue
@@ -945,6 +935,12 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+MAX_FAQ_BYTES = 16 * 1024 * 1024
+MAX_XLSX_BYTES = 64 * 1024 * 1024
+MAX_FAQ_ROWS = 20_000
+MAX_FAQ_COLUMNS = 256
+
+
 def _col_index(ref: str, fallback: int) -> int:
     """셀 참조("A1", "AB12") → 0-기반 열 인덱스. `r` 은 ECMA-376 에서 **선택**이라
     빠진 파일이 실제로 있다 — 그때 전부 0열로 뭉개지 않고 등장 순서를 쓴다."""
@@ -952,8 +948,13 @@ def _col_index(ref: str, fallback: int) -> int:
     for ch in ref or "":
         if not ch.isalpha():
             break
+        if not ch.isascii() or n > MAX_FAQ_COLUMNS:
+            raise ValidationError("잘못된 FAQ 셀 주소입니다.")
         n = n * 26 + (ord(ch.upper()) - 64)
-    return n - 1 if n else fallback
+    index = n - 1 if n else fallback
+    if not 0 <= index < MAX_FAQ_COLUMNS:
+        raise ValidationError("FAQ 열 수가 허용 범위를 초과했습니다.")
+    return index
 
 
 def _shared_strings(z: zipfile.ZipFile) -> list[str]:
@@ -1018,6 +1019,8 @@ def _read_sheet_rows(z: zipfile.ZipFile, path: str, strings: list[str]) -> list[
     root = ET.fromstring(z.read(path))
     rows: list[dict[int, str]] = []
     for row in root.iter(f"{_SSML}row"):
+        if len(rows) >= MAX_FAQ_ROWS + 1:
+            raise ValidationError("FAQ 행 수가 허용 범위를 초과했습니다.")
         cells: dict[int, str] = {}
         pos = 0
         for c in row:
@@ -1052,10 +1055,13 @@ def parse_faq_xlsx(data: bytes) -> tuple[list[dict], list[str]]:
             "JSONL 로 다시 내려받아 주세요."
         ) from exc
     with z:
+        files = z.infolist()
+        if len(files) > 512 or sum(f.file_size for f in files) > MAX_XLSX_BYTES:
+            raise ValidationError("FAQ 압축 해제 크기 또는 파일 수가 허용 범위를 초과했습니다.")
         strings = _shared_strings(z)
         rows: list[dict] = []
         tried: list[str] = []
-        for path in _sheet_paths_in_order(z):
+        for path in dict.fromkeys(_sheet_paths_in_order(z)):
             raw_rows = _read_sheet_rows(z, path, strings)
             # 헤더는 "필수 열이 실제로 있는 첫 행" 이다. 빈 셀만 있는 1행을 헤더로 삼으면
             # 모든 데이터 행이 {} 가 되어 0건이 나온다(실측).
@@ -1095,7 +1101,10 @@ def parse_faq_export(path: str) -> tuple[list[dict], list[str]]:
     """
     if not path or not os.path.isfile(path):
         raise ValidationError(f"FAQ 파일을 찾을 수 없습니다: {path!r}")
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read(MAX_FAQ_BYTES + 1)
+    if len(data) > MAX_FAQ_BYTES:
+        raise ValidationError("FAQ 파일은 최대 16 MiB입니다.")
     if not data.strip():
         raise ValidationError(f"FAQ 파일이 비어 있습니다: {path!r}")
     if data[:2] == b"PK":  # zip = xlsx

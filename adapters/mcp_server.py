@@ -7,6 +7,7 @@ transcripts, and supports only local stdio transport.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from functools import lru_cache
@@ -16,7 +17,8 @@ from typing import Literal, TypedDict
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from core import operations, token_store
+from core import channel_credentials, operations, token_store
+from core.errors import ValidationError
 from core import validation
 from core import management
 from core.media_upload import upload_media_content as upload_image_bytes
@@ -29,6 +31,9 @@ from core.confirmation import ConfirmationStore
 from core.context import build_context, operator_env_present
 
 logging.basicConfig(level=logging.INFO)
+# HTTPX INFO includes full URLs, including signed PUT credentials.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("docenty_bot_admin")
 _READ = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
@@ -52,11 +57,10 @@ mcp = FastMCP(
     instructions=(
         "세션을 시작하면(연결 직후) 먼저 `status_briefing` 을 1회 호출해 그 결과를 사용자에게 "
         "한국어로 간단히 요약·전달하라 — 접근 가능한 봇의 대화량·응답률, 건강 라벨(미해결율·피드백), "
-        "Top 미해결 주제, 개선 제안. 브리핑은 세션당 1회면 충분하며, 그 뒤엔 사용자의 요청을 처리한다."
+        "개선 제안. 브리핑은 세션당 1회면 충분하며, 그 뒤엔 사용자의 요청을 처리한다."
     ),
 )
-_AUDIT_PATH = os.getenv("DCTY_AUDIT_LOG", "dcty_mcp_audit.log")
-_SINK = file_sink(_AUDIT_PATH)
+_SINK = file_sink()
 
 RiskyAction = Literal[
     "create_bot",
@@ -83,6 +87,11 @@ RiskyAction = Literal[
     "toggle_quick_button",
     "delete_quick_button",
     "update_bot_settings",
+    "export_chats",
+    "chat_transcript",
+    "unresolved_questions",
+    "unresolved_summary",
+    "recent_chats",
     "channeltalk_import",
     "delete_knowledge_sources",
 ]
@@ -141,6 +150,15 @@ async def prepare_mutation(action: RiskyAction, arguments: dict) -> dict:
     바꾸거나 capability를 재사용하면 거부한다. 호스트는 이 별도 단계에서 사용자
     승인을 받아야 하며, 모델의 자체 호출만으로 사람 승인을 증명하지는 못한다.
     """
+    # The host can omit defaults. Bind them exactly as the wrapper will see them.
+    if tool := _SENSITIVE_TOOLS.get(action):
+        try:
+            bound = inspect.signature(tool).bind(confirmation_token="", **arguments)
+        except TypeError:
+            raise ValidationError("도구 인자를 확인하세요. 키는 로컬에만 등록하세요.") from None
+        bound.apply_defaults()
+        arguments = dict(bound.arguments)
+        del arguments["confirmation_token"]
     ctx = _ctx()
     actor = await ctx.resolve_actor()
     return _CONFIRMATIONS.prepare(actor, action, arguments)
@@ -533,13 +551,16 @@ async def list_knowledge_sources(bot_uid: str) -> list[dict]:
     return await operations.list_knowledge_sources(_ctx(), bot_uid)
 
 
-@mcp.tool(title="대화 내보내기", annotations=_READ)
-async def export_chats(bot_uid: str, limit: int = 50, with_transcript: bool = True) -> dict:
-    """대화 목록과 본문을 한 번에 내보낸다 — 수요 인사이트·파이프라인 입력용.
-
-    고객 대화 원문이 그대로 나오므로 건수가 감사에 남는다. limit 은 1~500.
-    반환: chats·count·failed_transcripts·truncated. truncated 면 뒤에 더 있다."""
-    return await operations.export_chats(_ctx(), bot_uid, limit, with_transcript)
+@mcp.tool(title="대화 내보내기", annotations=_EXECUTE)
+async def export_chats(
+    bot_uid: str, confirmation_token: str, limit: int = 50, with_transcript: bool = False
+) -> dict:
+    """대화 메타데이터 내보내기(1~500). 본문은 명시적 요청에만 포함한다.
+    대화 자료를 전달하기 전에 호스트에서 사용자 승인을 받고 prepare_mutation을 거친다."""
+    ctx = await _confirmed("export_chats", confirmation_token, {
+        "bot_uid": bot_uid, "limit": limit, "with_transcript": with_transcript,
+    })
+    return await operations.export_chats(ctx, bot_uid, limit, with_transcript)
 
 
 @mcp.tool(title="문의 현황", annotations=_READ)
@@ -762,16 +783,22 @@ async def upload_media_content(
     return await upload_image_bytes(ctx, bot_uid, file_name, content_type, content_base64)
 
 
-@mcp.tool(title="최근 대화 목록", annotations=_READ)
-async def recent_chats(bot_uid: str, limit: int = 20) -> list[dict]:
+@mcp.tool(title="최근 대화 목록", annotations=_EXECUTE)
+async def recent_chats(bot_uid: str, confirmation_token: str, limit: int = 20) -> list[dict]:
     """봇의 최근 대화 세션 목록(상태·주제·메시지수, 최근 활동순). 진단 시작점. 해당 봇의 워크스페이스 권한이 필요하다."""
-    return await operations.recent_chats(_ctx(), bot_uid, limit)
+    ctx = await _confirmed("recent_chats", confirmation_token, {
+        "bot_uid": bot_uid, "limit": limit,
+    })
+    return await operations.recent_chats(ctx, bot_uid, limit)
 
 
-@mcp.tool(title="대화 전사 조회", annotations=_READ)
-async def chat_transcript(bot_uid: str, chat_id: str, limit: int = 200) -> list[dict]:
+@mcp.tool(title="대화 전사 조회", annotations=_EXECUTE)
+async def chat_transcript(bot_uid: str, chat_id: str, confirmation_token: str, limit: int = 200) -> list[dict]:
     """한 대화(chat_id=recent_chats 의 id)의 메시지 전사(시간순). 실제 사용자↔봇 대화 확인. 해당 봇의 워크스페이스 권한이 필요하다."""
-    return await operations.chat_transcript(_ctx(), bot_uid, chat_id, limit)
+    ctx = await _confirmed("chat_transcript", confirmation_token, {
+        "bot_uid": bot_uid, "chat_id": chat_id, "limit": limit,
+    })
+    return await operations.chat_transcript(ctx, bot_uid, chat_id, limit)
 
 
 @mcp.tool(title="봇 진단 통계", annotations=_READ)
@@ -787,29 +814,35 @@ async def bot_stats(bot_uid: str, since: str | None = None, until: str | None = 
     return await operations.bot_stats(_ctx(), bot_uid, since, until)
 
 
-@mcp.tool(title="미해결 질문 목록", annotations=_READ)
+@mcp.tool(title="미해결 질문 목록", annotations=_EXECUTE)
 async def unresolved_questions(
-    bot_uid: str, limit: int = 50, since: str | None = None
+    bot_uid: str, confirmation_token: str, limit: int = 50, since: str | None = None
 ) -> list[dict]:
     """봇이 답하지 못한 사용자 질문 목록(개별 행). 지식/스킬 보강 후보.
     since=ISO8601(예 '2026-08-05')로 '어제 이후' 등 기간 제한."""
-    return await operations.unresolved_questions(_ctx(), bot_uid, limit, since)
+    ctx = await _confirmed("unresolved_questions", confirmation_token, {
+        "bot_uid": bot_uid, "limit": limit, "since": since,
+    })
+    return await operations.unresolved_questions(ctx, bot_uid, limit, since)
 
 
-@mcp.tool(title="미해결 질문 요약", annotations=_READ)
+@mcp.tool(title="미해결 질문 요약", annotations=_EXECUTE)
 async def unresolved_summary(
-    bot_uid: str, limit: int = 20, since: str | None = None
+    bot_uid: str, confirmation_token: str, limit: int = 20, since: str | None = None
 ) -> list[dict]:
     """미해결 질문을 문구 정규화 후 **빈도순으로 묶은 요약**(예: '평면도 어디?' 8회 1위).
     무엇을 먼저 지식으로 메울지 우선순위를 도구가 제시. since=ISO8601로 '어제 대화 기준' 등
     기간 제한. [{question, count, last_asked}]."""
-    return await operations.unresolved_summary(_ctx(), bot_uid, limit, since)
+    ctx = await _confirmed("unresolved_summary", confirmation_token, {
+        "bot_uid": bot_uid, "limit": limit, "since": since,
+    })
+    return await operations.unresolved_summary(ctx, bot_uid, limit, since)
 
 
 @mcp.tool(title="현황 브리핑", annotations=_READ)
 async def status_briefing(bot_uid: str | None = None, since: str | None = None) -> dict:
     """세션 시작 현황 브리핑 — 접근 가능한 봇(또는 bot_uid 지정 봇)의 현황을 1회 요약:
-    대화량·응답률, 건강 라벨(미해결율·피드백), Top 미해결 주제, 개선 제안. bot_uid 생략 시
+    대화량·응답률, 건강 라벨(미해결율·피드백), 개선 제안. 미해결 질문 문구는 포함하지 않는다. bot_uid 생략 시
     내 봇 전체(상한 있음). since=ISO8601로 기간 제한. **MCP 연결 직후 1회 자동 호출 권장.**"""
     return await operations.status_briefing(_ctx(), bot_uid=bot_uid, since=since)
 
@@ -1011,50 +1044,29 @@ if (Path(__file__).resolve().parents[1] / "core" / "knowledge.py").is_file():
 
 
 # ── 채널톡 → 도슨티 지식 이관 ──
-# 키는 인자로만 받고 저장하지 않는다. 이 MCP 는 로컬(stdio)에서 돌기 때문에 고객이
-# 자기 기기에서 실행하면 Documents 키가 우리 서버로 가지 않는다 — 이관 설득의 핵심이다.
-
-
 @mcp.tool(title="채널톡 미리보기", annotations=_READ_EXTERNAL)
 async def channeltalk_preview(
-    channeltalk_access_key: str,
-    channeltalk_access_secret: str,
+    connection: str,
     language: str | None = None,
     faq_file: str | None = None,
     include_drafts: bool = False,
 ) -> dict:
-    """채널톡(ALF)에서 우리 쪽으로 **무엇을 가져올 수 있는지** 읽기 전용 진단. 아무것도 쓰지 않는다.
-
-    키는 고객이 채널톡 `스페이스 설정 > 연동 > API 인증 키 관리` 에서 발급한다(공식 문서 문구).
-    secret 은 발급 직후 한 번만 보이므로 그때 받아적어야 한다(공식 문서 명시). 필요한 역할은
-    공식 문서에 적혀 있지 않으니 **워크스페이스 권한 설정을 따른다** — 스페이스 설정이 안 보이면
-    권한 문제이거나 스페이스가 아직 없는 것이다. 키는 **스페이스 단위**라 스페이스가 여러 개면
-    각각 발급해 따로 호출한다.
-
-    faq_file: 고객이 데스크 `[팀]>[도큐먼트]>스페이스>[FAQ]` 에서 내린 JSONL/XLSX 경로(선택).
-    FAQ 는 채널톡 API 에 리소스가 없어 파일만이 경로다.
-
-    include_drafts: 편집 중 초안(draft)까지 가져온다. 기본은 끔 - 초안은 목록 API 로 안 나와서
-    **아티클당 요청이 한 번 더** 들고(아티클 1,000건이면 2분쯤 추가), 아직 내보내지 않은 글이다.
-    적재 시 소스 제목에 `(초안)` 이 붙어 발행분과 구분된다.
-
-    결과의 not_migratable(규칙·태스크·지식 폴더구조·업로드 원본파일 등)을 **반드시 사용자에게
-    먼저 알려라.** 이관 후에 알리면 실망이 훨씬 비싸다."""
-    return await operations.channeltalk_preview(
-        _ctx(),
-        access_key=channeltalk_access_key,
-        access_secret=channeltalk_access_secret,
-        language=language,
-        faq_file=faq_file,
-        include_drafts=include_drafts,
+    """채널톡 이관 가능 자료를 진단한다. connection은 로컬에서 등록한 이름이다.
+    접근 키나 비밀키를 대화에 입력하지 않는다. faq_file은 전용 폴더에 둔 파일명만 받는다.
+    결과의 not_migratable과 비공개 자료 건수를 사용자에게 알린다."""
+    key, secret = channel_credentials.credentials(connection)
+    preview = await operations.channeltalk_preview(
+        _ctx(), access_key=key, access_secret=secret, language=language,
+        faq_file=channel_credentials.faq_path(faq_file), include_drafts=include_drafts,
     )
+    preview["faq"]["file"] = faq_file
+    return preview
 
 
 @mcp.tool(title="채널톡 이관", annotations=_EXECUTE)
 async def channeltalk_import(
     bot_uid: str,
-    channeltalk_access_key: str,
-    channeltalk_access_secret: str,
+    connection: str,
     confirmation_token: str,
     language: str | None = None,
     faq_file: str | None = None,
@@ -1062,46 +1074,35 @@ async def channeltalk_import(
     dry_run: bool = True,
     source_prefix: str = "[채널톡] ",
     limit: int | None = None,
+    include_private: bool = False,
+    target_sources: dict[str, str] | None = None,
+    plan_digest: str | None = None,
 ) -> dict:
-    """채널톡 아티클(+FAQ 파일)을 이 봇의 지식으로 적재.
-
-    ⚠️ **dry_run=True 가 기본이다.** 먼저 그대로 호출해 계획(planned/skipped/not_migratable)을
-    받아 사용자에게 보여주고 **승인받은 뒤** dry_run=False 로 다시 호출하라. 이 MCP 에
-    지식 소스 삭제는 operator 전용이라(`delete_knowledge_sources`) 고객 클라이언트로는
-    치울 수 없다(되돌리기는 rollback_knowledge_version 뿐).
-
-    같은 제목의 소스가 있으면 새 소스를 만들지 않고 **그 소스의 새 버전**으로 올린다 →
-    재실행이 안전하다. limit 으로 일부만 먼저 넣어 품질을 확인할 수 있다.
-
-    confirmation_token 은 prepare_mutation 으로 받는다. 인자에는 channeltalk_access_key 를
-    **포함한다**(secret 은 넣지 않는다). 키가 빠지면 승인 뒤 다른 채널톡 스페이스의 키로 바꿔
-    엉뚱한 지식을 적재할 수 있다. 확인 저장소는 인자의 SHA-256 다이제스트만 남긴다."""
-    ctx = await _confirmed(
-        "channeltalk_import",
-        confirmation_token,
-        {
-            "bot_uid": bot_uid,
-            "channeltalk_access_key": channeltalk_access_key,
-            "language": language,
-            "faq_file": faq_file,
-            "include_drafts": include_drafts,
-            "dry_run": dry_run,
-            "source_prefix": source_prefix,
-            "limit": limit,
-        },
-    )
+    """등록한 connection 이름으로 발행 자료만 이관한다. 키를 입력하지 않는다.
+    비공개·상태 미확인(include_private) 및 초안(include_drafts)은 별도 승인 시 직원용으로만 올린다.
+    faq_file은 전용 폴더의 파일명이다. 교체하려면 target_sources에 계획의 origin과 대상 UID를 매핑한다.
+    먼저 dry_run=True로 미리본다. 사용자에게 범위와 교체 대상을 보여주고 승인받은 후
+    같은 옵션, dry_run=False, 반환된 plan_digest를 사용한다. 매번 prepare_mutation이 필요하다."""
+    options = {
+        "language": language, "faq_file": faq_file, "include_drafts": include_drafts,
+        "dry_run": dry_run, "source_prefix": source_prefix, "limit": limit,
+        "include_private": include_private, "target_sources": target_sources, "plan_digest": plan_digest,
+    }
+    ctx = await _confirmed("channeltalk_import", confirmation_token, {
+        "bot_uid": bot_uid, "connection": connection, **options,
+    })
+    key, secret = channel_credentials.credentials(connection)
+    options["faq_file"] = channel_credentials.faq_path(faq_file)
     return await operations.channeltalk_import(
-        ctx,
-        bot_uid,
-        access_key=channeltalk_access_key,
-        access_secret=channeltalk_access_secret,
-        language=language,
-        faq_file=faq_file,
-        include_drafts=include_drafts,
-        dry_run=dry_run,
-        source_prefix=source_prefix,
-        limit=limit,
+        ctx, bot_uid, access_key=key, access_secret=secret, **options,
     )
+
+
+_SENSITIVE_TOOLS = {
+    func.__name__: func for func in (
+        channeltalk_import, export_chats, recent_chats, chat_transcript, unresolved_questions, unresolved_summary
+    )
+}
 
 
 def main() -> None:

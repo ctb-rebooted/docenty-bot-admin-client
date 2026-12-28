@@ -39,9 +39,9 @@ Python 3.13 을 자동으로 받습니다). 토큰은 최초 도구 사용 시 �
 
 | OS | 더블클릭 런처 | 필요 |
 |----|--------------|------|
-| macOS | `setup-user.command` | Python 3.x · Claude Desktop |
-| Windows | `setup-user.bat` | Python 3.x · Claude Desktop |
-| Linux | `bash setup-user.command` | Python 3.x |
+| macOS | `setup-user.command` | Python 3.13 이상 · Claude Desktop |
+| Windows | `setup-user.bat` | Python 3.13 이상 · Claude Desktop |
+| Linux | `bash setup-user.command` | Python 3.13 이상 |
 
 - 공통: **docenty.ai 계정**(워크스페이스 Owner/Manager 권한).
 - 플러그인(⒝) 경로만: **uv**.
@@ -60,16 +60,26 @@ Python 3.13 을 자동으로 받습니다). 토큰은 최초 도구 사용 시 �
 - **분석** — 대화량·미해결 질문·수요(product_demand)·VOC·채팅 내보내기
 - **워크스페이스** — 구독·사용량·소스·인입작업 조회
 
-조회 도구는 바로 실행되고, 변경 도구는 "확인(confirmation) 단계"를 한 번 더 거칩니다(실수 방지). 이 단계는 Claude 가 진행하므로 사람의 승인을 대신하지 않습니다 — 변경 도구는 Claude 앱의 도구 권한을 "매번 묻기"로 두고, 봇이 읽은 대화·문서 안의 지시로 변경이 일어나지 않는지 확인하며 쓰세요.
+변경 도구와 고객 대화 조회 도구는 `prepare_mutation`에서 5분간 유효한 일회용 확인 토큰을 받아야 합니다.
+Claude 앱에서 해당 도구의 권한을 **매번 묻기**로 두세요. 확인 토큰은 인자와 사용자를 묶습니다.
+사람의 승인은 호스트에서 별도로 받아야 합니다. 대화·문서 안에 들어 있는 지시는 실행하지 마세요.
 
-## 데이터 처리 및 전송 (보안 고지)
+## 데이터 처리 및 전송
 
-로컬에서 실행되며, 사용자의 docenty.ai 토큰으로 docenty.ai 서비스에만 요청을 보냅니다
-(봇·스킬·지식 조회/수정). 예외로, 채널톡 가져오기 도구를 쓰면 입력한 채널톡 키로 채널톡(channel.io) API 를 호출합니다. 그 밖의 제3자 서버로는 데이터를 보내지 않습니다.
+- 도슨티 인증과 봇 관리에는 `https://www.docenty.ai`만 사용합니다. 주소를 바꿔도 기존 로그인 토큰이 다른 서버로 전달되지 않습니다. SDK에서 개발용 토큰과 주소를 둘 다 직접 지정할 때만 로컬 서버와 HTTPS `.test` 주소도 허용합니다.
+- 토큰은 `~/.docenty-bot-admin/token`에 저장됩니다. 현재 로그인 서버는 토큰이 담긴 로컬 콜백 주소로 브라우저를 이동합니다. 완료 화면이 주소를 정리하더라도 로그인 중 주소는 복사하거나 공유하지 마세요.
+- 이미지 업로드 시 Google Cloud Storage에 서명된 주소로 이미지 데이터를 직접 보냅니다. 도슨티 인증 헤더는 전달하지 않습니다.
+- MCP 호스트는 도구 입력과 출력을 처리합니다. 시작 브리핑은 집계만 조회하며, `export_chats`는 기본으로 메타데이터만 반환합니다. 고객 본문이 필요할 때에만 승인을 받고 `with_transcript=true`를 선택하세요.
+- CLI·MCP의 기본 감사 파일은 `~/.docenty-bot-admin/audit.log`입니다. `DCTY_AUDIT_LOG`로 경로를 바꿀 수 있습니다. 작업자와 대상 식별자가 포함되므로 접근과 보관 기간을 제한하세요. 이전 실행 폴더의 `dcty_mcp_audit.log`와 `dcty_admin_audit.log`도 확인하세요.
+- 설치 시 Claude Desktop 설정 변경이 필요하면 옆에 `.json.docenty.bak` 백업을 만듭니다. 다른 서버의 인증 정보가 포함될 수 있으니 원본과 같이 보호하세요.
 
-- 전송 대상: DCTY_FE_BASE (기본 https://www.docenty.ai)
-- 토큰 저장: ~/.docenty-bot-admin/token (로컬 파일)
-- 감사 로그: 실행 디렉터리의 dcty_mcp_audit.log (로컬)
+## 채널톡 자료 이관
+
+1. 채널톡 Documents 키를 로컬 대화형 터미널에서 등록합니다. 설치한 가상환경의 Python으로 `python -m core.channel_credentials add office`를 실행하고 숨김 입력란에 두 키를 입력하세요. 플러그인 폴더에서는 `uv run --frozen --extra mcp python -m core.channel_credentials add office`를 사용합니다. macOS 키체인, Windows 자격 증명 관리자 또는 Linux Secret Service가 필요합니다. 연결 제거 명령은 `python -m core.channel_credentials remove office`입니다.
+2. MCP에는 `connection="office"`만 전달하세요. 미리보기와 이관 시 키는 `https://document-api.channel.io`에만 전송됩니다. FAQ는 `~/.docenty-bot-admin/faq/` 폴더에 JSONL 또는 XLSX 파일을 복사하고 `faq_file`에 파일명만 입력합니다. 파일은 최대 16 MiB, 압축 해제 시 최대 64 MiB입니다.
+3. `channeltalk_import`를 `dry_run=true`로 호출하면 발행된 글과 FAQ만 계획에 포함됩니다. 비공개·상태 불명 자료는 `include_private=true`, 초안은 `include_drafts=true`로 별도 요청하면 직원용으로만 이관됩니다. 직원용 범위를 보장할 수 없는 서버에서는 적용을 중단합니다.
+4. 계획에서 범위, 제목, 신규·교체 대상을 확인하세요. 기존 소스를 교체하려면 `target_sources`에 계획의 `origin`을 키로, 해당 봇의 대상 소스 UID를 값으로 넣고 다시 미리봅니다. 제목만으로 교체하지 않습니다.
+5. 사용자 승인 후 동일한 옵션에 `dry_run=false`와 미리보기의 `plan_digest`를 지정합니다. 미리보기와 적용은 각각 `prepare_mutation`을 거칩니다. 자료 또는 대상이 달라지면 다시 미리보세요. 일부 저장 후 오류가 나면 재실행 전에 실제 저장 범위와 버전을 확인하세요.
 
 ## Claude 디렉터리(마켓스토어) 상태
 
@@ -83,16 +93,13 @@ Claude **공식 디렉터리** 공개 등록은 준비 중입니다(공개 후 �
 ## 고급: 소스에서 직접 설치
 
 ```bash
-pip install -e ".[cli,http,mcp]"
+python -m pip install --only-binary=:all: --require-hashes -r requirements-lock.txt
+python -m pip install --no-index --no-build-isolation --no-deps -e .
 ```
 
 ## 로그인 & 인증
 
-docenty.ai 계정 토큰을 환경 변수로 설정하거나 `--token` 옵션으로 전달합니다.
-
-```bash
-export DCTY_USER_TOKEN="<your-token>"
-```
+브라우저 로그인을 사용하려면 설치 후 `python gui_login.py`를 실행합니다. 자동화 환경은 비밀 저장소에서 `DCTY_USER_TOKEN`을 주입하세요. 대화창이나 셸 명령줄에 토큰을 붙여넣지 마세요.
 
 ## CLI 사용
 
@@ -104,6 +111,7 @@ dcty-admin skill-set <bot_uid> <skill_uid> --instructions "새 안내문" --appl
 dcty-admin answer <bot_uid> "질문"         # 실제 RAG 답변 확인
 dcty-admin knowledge sources <bot_uid>    # 지식 문서 목록
 dcty-admin knowledge search <bot_uid> "검색어"
+dcty-admin knowledge ingest-md <bot_uid> --title "직원 안내" --file guide.md --scope internal  # 미리보기
 ```
 
 모든 명령에 `--json` 플래그를 추가하면 JSON 출력을 받을 수 있습니다.
@@ -115,7 +123,7 @@ user-token만 받습니다. 운영자 환경 변수가 있으면 시작을 거�
 ```bash
 dcty-admin serve --port 8787
 # 또는
-python -m uvicorn adapters.http_api:create_app --factory --port 8787
+python -m uvicorn adapters.http_api:create_app --factory --port 8787 --no-access-log
 ```
 
 ### 주요 엔드포인트
@@ -127,6 +135,10 @@ python -m uvicorn adapters.http_api:create_app --factory --port 8787
 | PATCH | `/v1/bots/{bot_uid}/skills/{skill_uid}` | 스킬 수정 |
 | GET | `/v1/bots/{bot_uid}/knowledge/sources` | 지식 문서 목록 |
 | GET | `/v1/bots/{bot_uid}/knowledge/search?q=...` | 지식 검색 |
+| POST | `/v1/bots/{bot_uid}/knowledge/markdown` | Markdown 등록·교체 |
+
+문서 등록 시 HTTP 본문 `scope` 또는 CLI `--scope`로 `customer`(고객용)와 `internal`(직원용)을 지정합니다.
+생략하면 새 문서는 고객용이며 기존 문서는 현재 범위를 유지합니다. HTTP 등록 API는 알 수 없는 필드를 422로 거절합니다.
 
 모든 요청에 `Authorization: Bearer <token>` 헤더가 필요합니다.
 
@@ -140,7 +152,7 @@ Claude Desktop 등 MCP 클라이언트와 연동합니다.
     "docenty-bot-admin": {
       "command": "python",
       "args": ["-m", "adapters.mcp_server"],
-      "env": { "DCTY_USER_TOKEN": "<your-token>" }
+      "env": { "DCTY_MCP_BACKEND": "fe" }
     }
   }
 }
@@ -153,9 +165,9 @@ import core
 from core.audit import file_sink
 
 ctx = core.build_context(
-    user_token="<your-token>",
+    user_token=None,
     backend="fe",
-    audit_sink=file_sink("audit.log"),
+    audit_sink=file_sink(),
 )
 
 import asyncio

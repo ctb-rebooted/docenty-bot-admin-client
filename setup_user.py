@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -34,6 +35,24 @@ def _config_path() -> Path:
     return Path.home() / ".config/Claude/claude_desktop_config.json"
 
 
+def _atomic_write(path: Path, data: bytes) -> None:
+    # Temporary files and backups can contain credentials for other servers.
+    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _write_config(fe_base: str) -> Path:
     """Claude Desktop 설정에 docenty-bot-admin 항목을 병합 기록.
     env 는 DCTY_FE_BASE 만 — 토큰(DCTY_USER_TOKEN)은 ~/.docenty-bot-admin/token 에서 런타임에 자동 로드된다.
@@ -45,14 +64,19 @@ def _write_config(fe_base: str) -> Path:
     }
     path = _config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    cfg: dict = {}
-    if path.exists():
-        try:
-            cfg = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            cfg = {}
-    cfg.setdefault("mcpServers", {})["docenty-bot-admin"] = entry
-    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    if path.is_symlink():
+        raise ValueError("Claude 설정 파일의 심볼릭 링크를 확인하세요.")
+    original = path.read_bytes() if path.exists() else None
+    cfg = json.loads(original) if original is not None else {}
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("mcpServers", {}), dict):
+        raise ValueError("Claude 설정 형식을 확인하세요.")
+    servers = cfg.setdefault("mcpServers", {})
+    if servers.get("docenty-bot-admin") == entry:
+        return path
+    servers["docenty-bot-admin"] = entry
+    if original is not None:
+        _atomic_write(path.with_suffix(".json.docenty.bak"), original)
+    _atomic_write(path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
     return path
 
 
@@ -73,12 +97,10 @@ async def _verify() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Docenty MCP 사용자 셋업(user-token, 마스터키 불필요)")
-    # 사내 테스트용 — 고객 안내에는 쓰지 않는다(도움말에 숨김)
-    ap.add_argument("--fe-base", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--no-config", action="store_true", help="Claude Desktop 설정을 건드리지 않고 로그인/검증만")
     args = ap.parse_args()
 
-    fe_base = (args.fe_base or FE_BASE).rstrip("/")
+    fe_base = FE_BASE
     os.environ["DCTY_FE_BASE"] = fe_base
     print(f"▶ 대상 서버: {fe_base}")
 
@@ -102,7 +124,11 @@ def main() -> int:
         print("\n(설정 파일 기록 생략 — CLI 로 바로 사용 가능: `dcty-admin bots`)")
         return 0
 
-    path = _write_config(fe_base)
+    try:
+        path = _write_config(fe_base)
+    except (ValueError, OSError):
+        print("Claude 설정을 갱신하지 못했습니다. 기존 JSON 형식과 파일 권한을 확인하세요.")
+        return 1
     print(f"\n✅ Claude Desktop 설정 완료: {path}")
     print("▶ Claude Desktop 을 완전히 종료 후 재시작하세요.")
     print('   이후 Claude 에게: "내 봇 목록 보여줘" / "○○봇에 이 문서 지식 추가하고 검증해줘"')

@@ -36,26 +36,20 @@ TOKEN_PATH = Path.home() / ".docenty-bot-admin" / "token"
 _REFRESH_SKEW_SECONDS = 60
 
 
+FE_ORIGIN = "https://www.docenty.ai"
+
+
 def check_fe_base(base: str) -> str:
-    """토큰을 실어 보낼 FE 주소는 https 여야 한다(로컬 개발 서버만 예외).
+    """Only the production origin may receive a desktop credential."""
+    if isinstance(base, str) and base.rstrip("/") == FE_ORIGIN:
+        return FE_ORIGIN
+    from core.fe_client import FeConfigError
 
-    `DCTY_FE_BASE` 는 설정 파일·`setup_user.py --fe-base` 로 들어온다. http 를 받으면 2시간짜리
-    토큰이 평문으로 흐른다.
-    """
-    from urllib.parse import urlsplit
-
-    base = base.rstrip("/")
-    u = urlsplit(base)
-    local = (u.hostname or "") in ("localhost", "127.0.0.1", "::1")
-    if not u.hostname or u.username or u.password or not (u.scheme == "https" or (u.scheme == "http" and local)):
-        # 호출자 입력 오류(400)가 아니라 설정 오류로 올린다(http_security 가 ValueError 를 400 으로 바꾼다).
-        from core.fe_client import FeConfigError
-        raise FeConfigError(f"DCTY_FE_BASE 는 https 주소여야 합니다(로컬 개발만 http 허용): {u.scheme}://{u.hostname}")
-    return base
+    raise FeConfigError("인증 정보는 https://www.docenty.ai 로만 전송할 수 있습니다.")
 
 
 def _fe_base() -> str:
-    return check_fe_base(os.getenv("DCTY_FE_BASE", "https://www.docenty.ai"))
+    return check_fe_base(os.getenv("DCTY_FE_BASE", FE_ORIGIN))
 
 
 def _login_port() -> int:
@@ -142,6 +136,7 @@ def browser_login(log: Callable[[str], None] | None = None) -> str:
     CLI 에서는 log=print 를 넘겨 stdout 으로 안내해도 된다.
     """
     emit = log or (lambda m: logger.info("%s", m))
+    origin = _fe_base()
     port = _login_port()
     # FE preserves the redirect path, so the nonce binds this callback to this
     # login attempt without requiring a new FE query parameter contract.
@@ -199,20 +194,31 @@ def browser_login(log: Callable[[str], None] | None = None) -> str:
                 self.send_error(400, "Expected one nonempty jwt")
                 return
             jwt = tokens[0]
+            # The current FE redirects with a bearer JWT. Replace the visible
+            # history entry immediately, without reflecting any request fields.
+            nonce = secrets.token_urlsafe(24)
+            page = (
+                f"""<!doctype html><meta charset="utf-8"><script nonce="{nonce}">"""
+                """history.replaceState(null, "", "/complete");</script>"""
+                "<h2>로그인 완료 ✓</h2><p>이 창은 닫으셔도 됩니다.</p>"
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", f"default-src 'none'; script-src 'nonce-{nonce}'; frame-ancestors 'none'")
             self.end_headers()
             box["jwt"] = jwt
-            self.wfile.write("<h2>로그인 완료 ✓</h2><p>이 창은 닫으셔도 됩니다.</p>".encode("utf-8"))
+            self.wfile.write(page)
 
     timeout_s = int(os.getenv("DCTY_LOGIN_TIMEOUT", "120"))
     server = HTTPServer(("127.0.0.1", port), _CB)
     redirect = f"http://127.0.0.1:{server.server_port}{callback_path}"
-    url = f"{_fe_base()}/api/v2/desktop-token?{urlencode({'redirect': redirect})}"
+    url = f"{origin}/api/v2/desktop-token?{urlencode({'redirect': redirect})}"
     timer = threading.Timer(0.6, lambda: webbrowser.open(url))
     deadline = time.monotonic() + timeout_s
     try:
-        emit(f"브라우저에서 도슨티 로그인 페이지가 열립니다:\n  {url}")
+        emit(f"브라우저에서 도슨티 로그인 페이지가 열립니다. ({origin})")
         emit("(이미 로그인돼 있으면 재입력 없이 바로 완료됩니다.)")
         timer.start()
         while "jwt" not in box:

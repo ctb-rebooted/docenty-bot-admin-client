@@ -9,7 +9,7 @@
 로그인 loopback 구현은 token_store 에 있다(MCP 실행 중 자동 재발급과 동일 경로를 쓰기 위함).
 이 CLI 는 stdout 으로 안내를 찍어도 되므로 log=print 를 넘긴다.
 
-env: DCTY_FE_BASE (기본 https://www.docenty.ai — 로컬/프리뷰 테스트 시 교체)
+env: DCTY_FE_BASE (기본 https://www.docenty.ai 전용)
 
 사용:
   python gui_login.py            # 로그인만

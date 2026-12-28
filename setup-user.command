@@ -14,8 +14,8 @@ if [ ! -d .venv ]; then
 fi
 
 echo "▶ 의존성 설치…"
-./.venv/bin/pip install -q --upgrade pip
-./.venv/bin/pip install -q -e ".[mcp,cli,http]"
+./.venv/bin/python -m pip install -q --only-binary=:all: --require-hashes -r requirements-lock.txt
+./.venv/bin/python -m pip install -q --no-index --no-build-isolation --no-deps -e .
 
 echo "▶ 셋업 실행(브라우저 로그인)…"
 ./.venv/bin/python setup_user.py "$@"

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import hashlib
+import json
 import os
 import re
 from datetime import datetime, timezone
@@ -123,7 +124,7 @@ EXPORT_MAX_CHATS = 500          # 한 번에 내보낼 대화 수 상한(BE hist
 
 
 async def export_chats(ctx: AdminContext, bot_uid: str, limit: int = 50,
-                       with_transcript: bool = True) -> dict:
+                       with_transcript: bool = False) -> dict:
     """대화 목록과 본문을 한 번에 모아 내보낸다.
 
     이 레포에서 개인정보가 가장 많이 나가는 경로다. 그래서 건수를 감사에 남기고,
@@ -135,9 +136,14 @@ async def export_chats(ctx: AdminContext, bot_uid: str, limit: int = 50,
     # (BE 모드는 history 가 500 에서 자른다). 두 모드의 상한을 맞춘다.
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= EXPORT_MAX_CHATS:
         raise ValidationError(f"limit 은 1~{EXPORT_MAX_CHATS} 사이 정수여야 합니다.")
+    await ctx.resolve_actor()
     await ctx.backend.assert_read(ctx.actor_email, bot_uid)
     chats = await ctx.backend.recent_chats(ctx.actor_email, bot_uid, limit)
-    rows = [dict(c) for c in (chats or [])]
+    # Even a list response may contain excerpts. Only keep scalar metadata.
+    fields = {"id", "uid", "chat_id", "chatId", "created_at", "createdAt", "updated_at",
+              "updatedAt", "message_count", "messageCount", "status"}
+    rows = [{k: v for k, v in c.items() if k in fields and isinstance(v, (str, int))}
+            for c in (chats or [])[:limit]]
 
     failed = 0
     if with_transcript and rows:
@@ -158,7 +164,7 @@ async def export_chats(ctx: AdminContext, bot_uid: str, limit: int = 50,
                         ctx.actor_email, bot_uid, cid, EXPORT_TRANSCRIPT_CAP)
                 except Exception as e:
                     row["messages"] = []
-                    row["transcript_error"] = f"{type(e).__name__}: {e}"
+                    row["transcript_error"] = type(e).__name__
                     failed += 1
 
         await asyncio.gather(*(fill(r) for r in rows))
@@ -276,11 +282,17 @@ async def test_answer(ctx: AdminContext, bot_uid: str, question: str) -> dict:
 
 # ── 이력/통계(진단) — 읽기 전용. authz+조회는 백엔드가 Postgres 안에서 완결(operator 전용) ──
 async def recent_chats(ctx: AdminContext, bot_uid: str, limit: int = 20) -> list[dict]:
-    return await ctx.backend.recent_chats(ctx.actor_email, bot_uid, limit)
+    await ctx.resolve_actor()
+    rows = await ctx.backend.recent_chats(ctx.actor_email, bot_uid, limit)
+    _audit(ctx, "recent_chats", bot_uid=bot_uid, count=len(rows or []))
+    return rows
 
 
 async def chat_transcript(ctx: AdminContext, bot_uid: str, chat_id: str, limit: int = 200) -> list[dict]:
-    return await ctx.backend.chat_transcript(ctx.actor_email, bot_uid, chat_id, limit)
+    await ctx.resolve_actor()
+    rows = await ctx.backend.chat_transcript(ctx.actor_email, bot_uid, chat_id, limit)
+    _audit(ctx, "chat_transcript", bot_uid=bot_uid, count=len(rows or []))
+    return rows
 
 
 async def bot_stats(
@@ -292,13 +304,19 @@ async def bot_stats(
 async def unresolved_questions(
     ctx: AdminContext, bot_uid: str, limit: int = 50, since: str | None = None
 ) -> list[dict]:
-    return await ctx.backend.unresolved_questions(ctx.actor_email, bot_uid, limit, since)
+    await ctx.resolve_actor()
+    rows = await ctx.backend.unresolved_questions(ctx.actor_email, bot_uid, limit, since)
+    _audit(ctx, "unresolved_questions", bot_uid=bot_uid, count=len(rows or []))
+    return rows
 
 
 async def unresolved_summary(
     ctx: AdminContext, bot_uid: str, limit: int = 20, since: str | None = None
 ) -> list[dict]:
-    return await ctx.backend.unresolved_summary(ctx.actor_email, bot_uid, limit, since)
+    await ctx.resolve_actor()
+    rows = await ctx.backend.unresolved_summary(ctx.actor_email, bot_uid, limit, since)
+    _audit(ctx, "unresolved_summary", bot_uid=bot_uid, count=len(rows or []))
+    return rows
 
 
 # ── writes (Owner/Manager) ──
@@ -314,8 +332,8 @@ async def update_skill_instructions(ctx: AdminContext, bot_uid: str, skill_uid: 
         bot_uid=bot_uid,
         skill_uid=skill_uid,
         role=c.get("role"),
-        before=old,
-        after=instructions,
+        old_chars=len(old or ""),
+        chars=len(instructions),
     )
     return {"ok": True, "skill_uid": skill_uid, "before": old, "after": instructions}
 
@@ -335,7 +353,6 @@ async def update_skill(ctx: AdminContext, bot_uid: str, skill_uid: str, **fields
         skill_uid=skill_uid,
         role=c.get("role"),
         changed=list(body),
-        before={k: before.get(k) for k in body},
     )
     return {"ok": True, "skill_uid": skill_uid, "changed": body, "before": {k: before.get(k) for k in body}}
 
@@ -365,7 +382,6 @@ async def set_skill_workflow(
         "steps": project_public_steps(before.get("steps")),
         "tools": project_public_tools(before.get("tools")),
     }
-    after_view = {"steps": project_public_steps(steps), "tools": project_public_tools(resolved_tools)}
     await ctx.backend.update_skill(bot_uid, skill_uid, {"tools": resolved_tools, "steps": steps})
     _audit(
         ctx,
@@ -375,10 +391,9 @@ async def set_skill_workflow(
         role=c.get("role"),
         steps=len(steps),
         tools=len(tools),
-        # 통째로 갈아끼우는 연산이라 '무엇이 지워졌나'(before)와 '지금 무엇이 살아있나'(after)를
-        # 둘 다 남겨야 사후 추적이 된다.
-        before=before_view,
-        after=after_view,
+        # SDK sinks can trace structural edits without receiving prompts or credentials.
+        before={"steps": [{"id": step.get("id")} for step in before_view["steps"]]},
+        after={"steps": [{"id": step.get("id")} for step in steps]},
     )
     return {
         "ok": True,
@@ -1041,42 +1056,31 @@ async def create_bot(ctx: AdminContext, workspace_uid: str, name: str, prompt: s
 
 
 # ── 세션 시작 현황 브리핑(consumer) ──────────────────────────────────────────
-# MCP 연결 직후 1회 자동 호출용. 기존 이력/통계 도구(bot_stats·unresolved_summary)를
+# MCP 연결 직후 1회 자동 호출용. 봇 통계를
 # 조합해 "지금 이 봇 어떤 상황"을 한 번에 전달한다(관리자가 도구를 하나씩 안 부르게).
 
 _BRIEFING_MAX_BOTS = 10       # 자동 브리핑이 너무 커지지 않게 상한(초과 시 truncated 명시)
-_BRIEFING_TOP_UNRESOLVED = 5  # 봇당 Top 미해결 주제 개수
 
 
 def _pct(v: float | None) -> str:
     return f"{round(v * 100, 1)}%" if isinstance(v, (int, float)) else "-"
 
 
-def _bot_suggestions(ur: dict, fb: dict, top: list[dict]) -> list[str]:
-    """건강 라벨 + Top 미해결로 규칙 기반 개선 제안을 만든다(휴리스틱)."""
-    out: list[str] = []
-    ur_label = ur.get("label")
-    if ur_label in ("위험", "주의") and top:
-        topics = ", ".join(f'"{t["question"]}"({t["count"]})' for t in top[:3])
-        out.append(f"미해결율 {_pct(ur.get('value'))} ({ur_label}) — 지식 보강 우선순위: {topics}")
-    elif ur_label == "좋음":
+def _bot_suggestions(ur: dict, fb: dict) -> list[str]:
+    out = []
+    if ur.get("label") in ("위험", "주의"):
+        out.append(f"미해결율 {_pct(ur.get('value'))} — 사용자 승인 후 미해결 질문을 확인하세요.")
+    elif ur.get("label") == "좋음":
         out.append("미해결율 양호 — 지식 커버리지 안정적")
     if fb.get("label") == "위험":
-        out.append(f"부정 피드백 비율 높음(긍정 {_pct(fb.get('value'))}) — 답변 품질·톤 점검 권장")
-    if not out:
-        out.append("특이 신호 없음")
-    return out
+        out.append("부정 피드백 비율 높음 — 답변 품질·톤 점검 권장")
+    return out or ["특이 신호 없음"]
 
 
-def _compose_bot_brief(bot: dict, stats: dict, unresolved: list[dict]) -> dict:
+def _compose_bot_brief(bot: dict, stats: dict) -> dict:
     health = stats.get("health") or {}
     ur = health.get("unresolved_rate") or {}
     fb = health.get("feedback_positive_rate") or {}
-    top = [
-        {"question": u.get("question"), "count": u.get("count")}
-        for u in (unresolved or [])
-        if u.get("question")
-    ]
     return {
         "bot_uid": bot.get("bot_uid"),
         "bot_name": bot.get("name"),
@@ -1094,8 +1098,7 @@ def _compose_bot_brief(bot: dict, stats: dict, unresolved: list[dict]) -> dict:
                 "sample": fb.get("sample"),
             },
         },
-        "top_unresolved": top,
-        "suggestions": _bot_suggestions(ur, fb, top),
+        "suggestions": _bot_suggestions(ur, fb),
     }
 
 
@@ -1104,7 +1107,7 @@ async def status_briefing(
 ) -> dict:
     """접근 가능한 봇(또는 지정 봇)의 현황을 1회 요약해 전달한다.
 
-    담는 것: 대화량·응답률, 건강 라벨(미해결율·피드백), Top 미해결 주제, 개선 제안.
+    담는 것: 대화량·응답률, 건강 라벨(미해결율·피드백), 개선 제안.
     bot_uid 를 주면 그 봇만, 없으면 내 봇 전체(상한 _BRIEFING_MAX_BOTS)를 브리핑한다.
     """
     if bot_uid:
@@ -1122,11 +1125,10 @@ async def status_briefing(
             continue
         # 브리핑은 채널별 인입을 안 쓴다 — 큰 봇에서 1초 이상 걸리는 집계를 건너뛴다
         stats = await bot_stats(ctx, bid, since, include_inflow=False)
-        unresolved = await unresolved_summary(ctx, bid, _BRIEFING_TOP_UNRESOLVED, since)
         # 봇 이름이 목록에 없으면 stats 의 bot_name 으로 보완.
         if not b.get("name"):
             b = {**b, "name": stats.get("bot_name")}
-        briefs.append(_compose_bot_brief(b, stats, unresolved))
+        briefs.append(_compose_bot_brief(b, stats))
 
     result = {"scope": "consumer", "since": since, "bot_count": len(briefs), "bots": briefs}
     if truncated:
@@ -1213,16 +1215,8 @@ async def send_preview_message(ctx: AdminContext, bot_uid: str, session_uid: str
 
 # ── 채널톡 → 도슨티 지식 이관 ──
 #
-# 설계 결정 두 개를 여기 남긴다.
-#
-# 1) **키를 저장하지 않는다.** Documents API 키는 호출 인자로만 받고, 감사 로그에는
-#    스페이스 id 와 건수만 남긴다(_audit 에 키를 넘기지 않는다). 고객 입장에서
-#    "비밀번호 아님 / 쓰기 불가(이 클라이언트에 쓰기 메서드가 없음) / 언제든 삭제 가능"
-#    이 성립해야 이관 설득이 된다.
-# 2) **import 의 기본은 dry_run=True.** 아티클 수백 건을 라이브 봇에 한 번에 밀어넣는
-#    동작인데 지식 소스 삭제는 **operator 전용**이다(`delete_knowledge_sources`). 고객이
-#    자기 클라이언트로는 치울 수 없다. 그래서 첫 호출은
-#    항상 계획만 돌려주고, 실제 적재는 호출자가 dry_run=False 를 명시해야 한다.
+# MCP는 로컬 키 저장소에서 읽은 값만 전달한다. 키는 감사 기록에 남기지 않는다.
+# 적용은 공개 범위와 소스가 포함된 미리보기 계획을 확인한 다음에만 허용한다.
 
 
 async def channeltalk_preview(
@@ -1315,7 +1309,7 @@ async def channeltalk_preview(
         "not_migratable": list(ct.NOT_MIGRATABLE),
         "next_step": (
             "channeltalk_import 를 dry_run=True(기본)로 호출해 적재 계획을 확인한 뒤, "
-            "dry_run=False 로 실제 적재한다."
+            "사용자 승인 후 반환된 plan_digest와 dry_run=False 로 실제 적재한다."
         ),
     }
 
@@ -1376,21 +1370,18 @@ async def channeltalk_import(
     dry_run: bool = True,
     source_prefix: str = "[채널톡] ",
     limit: int | None = None,
+    include_private: bool = False,
+    target_sources: dict[str, str] | None = None,
+    plan_digest: str | None = None,
 ) -> dict:
-    """채널톡 아티클(+FAQ 파일)을 이 봇의 지식으로 적재한다.
-
-    ⚠️ **dry_run=True 가 기본이다.** 먼저 계획을 받아 사용자에게 보여주고 승인받은 뒤
-    dry_run=False 로 다시 호출한다. 지식 소스 삭제는 operator 전용이라 고객 클라이언트로는
-    치울 수 없다.
-
-    같은 제목의 소스가 이미 있으면 **그 소스의 새 버전**으로 올린다(중복 생성 안 함).
-    그래서 재실행이 안전하고, 틀어지면 rollback_knowledge_version 으로 되돌린다.
-    """
+    """미리본 자료와 대상이 일치할 때만 이관한다. 비공개 자료는 직원용으로 분리한다."""
     from core import channeltalk as ct
 
-    # 다른 모든 쓰기 operation 과 같은 순서로 신원을 먼저 확정한다. 이게 없으면 감사 기록의
-    # actor_email 이 "(fe-token)" 으로 남고(고객 클라이언트가 스스로 치울 수 없는 유일한 대량 쓰기다),
-    # FeClient 의 pin_token 이 안 걸려 토큰이 중간에 갱신될 수 있다.
+    if not dry_run and not plan_digest:
+        raise ValidationError("먼저 dry_run=True로 계획을 확인한 뒤 plan_digest를 전달하세요.")
+    if limit is not None and limit < 1:
+        raise ValidationError("limit은 1 이상이어야 합니다.")
+
     await ctx.resolve_actor()
     c = await ctx.backend.assert_admin(ctx.actor_email, bot_uid)
     client = ct.DocumentsClient(access_key, access_secret)
@@ -1398,6 +1389,9 @@ async def channeltalk_import(
     articles, warnings = await client.all_articles(
         language=language, space=space, include_drafts=include_drafts
     )
+    space_id = space.get("id")
+    if not space_id:
+        raise ValidationError("이관할 스페이스를 확인할 수 없습니다.")
     low = _low_coverage(articles)
 
     plan: list[dict] = []
@@ -1414,8 +1408,13 @@ async def channeltalk_import(
         raw_title = str(a.get("title") or a.get("name") or "").strip() or f"article-{a.get('id') or i}"
         # 초안은 **제목에 표시한다.** 발행분과 섞이면 어느 게 현재 글인지 알 수 없고,
         # 같은 아티클의 발행분·초안이 같은 제목이라 서로를 덮어쓴다.
-        if a.get("state") == "draft":
+        state = a.get("state")
+        public = state == "published"
+        allowed = public or (include_drafts if state == "draft" else include_private)
+        if state == "draft":
             raw_title = f"{raw_title} (초안)"
+        elif not public:
+            raw_title = f"{raw_title} (직원용)"
         # id 가 없을 수 있으므로(실측 가드) 순번으로 떨어진다. (#None) 로 또 충돌하면 안 된다.
         title = _unique_title(raw_title, str(a.get("revision_id") or a.get("id") or f"seq{i}"))
         plan.append(
@@ -1427,7 +1426,9 @@ async def channeltalk_import(
                 "state": str(a.get("state") or ""),
                 "source_title": f"{source_prefix}{title}".strip(),
                 "chars": len(md),
-                "skipped": None if has_content else "본문이 비어 있음(제목뿐)",
+                "scope": "customer" if public else "internal",
+                "skipped": ("비공개 또는 상태 미확인" if not allowed else
+                            None if has_content else "본문이 비어 있음(제목뿐)"),
                 "_markdown": md,
             }
         )
@@ -1435,42 +1436,27 @@ async def channeltalk_import(
     if faq_file:
         rows, problems = ct.parse_faq_export(faq_file)
         usable = [r for r in rows if r.get("questions") and r.get("answer")]
-        # 1만건을 한 소스로 묶으면 3.5MB 마크다운 한 덩이가 된다(실측). 상한에서 나눈다.
-        docs = ct.faq_to_documents(usable, title="FAQ")
-        if not docs:
-            plan.append(
-                {
-                    "kind": "faq",
-                    "channeltalk_id": "",
-                    "language": "",
-                    "state": "",
-                    "source_title": f"{source_prefix}FAQ".strip(),
-                    "chars": 0,
-                    "faq_rows": 0,
-                    "faq_dropped": len(rows),
-                    "faq_problems": problems[:20],
-                    "skipped": "쓸 수 있는 FAQ 행이 없음",
-                    "_markdown": "",
-                }
-            )
-        for doc_title, md in docs:
-            # FAQ 제목이 'FAQ' 라는 아티클과 부딪힐 수 있다. 아티클과 **같은** 유일화를 태운다.
-            title = _unique_title(doc_title, "faq")
-            plan.append(
-                {
-                    "kind": "faq",
-                    "channeltalk_id": "",
-                    "language": "",
-                    "state": "",
+        if not usable:
+            plan.append({"source_title": f"{source_prefix}FAQ", "skipped": "유효한 FAQ 없음"})
+        for scope in ("customer", "internal"):
+            group = [r for r in usable if (r["publishState"] == "published") == (scope == "customer")]
+            if not group:
+                continue
+            label = "FAQ" if scope == "customer" else "FAQ (직원용)"
+            if scope == "internal" and not include_private:
+                plan.append({"source_title": f"{source_prefix}{label}",
+                             "skipped": f"비공개 또는 상태 미확인 FAQ {len(group)}건"})
+                continue
+            for part, (title, md) in enumerate(ct.faq_to_documents(group, title=label), 1):
+                title = _unique_title(title, f"faq-{part}")
+                plan.append({
+                    "kind": "faq", "part": part, "scope": scope,
+                    "state": "published" if scope == "customer" else "private_or_unknown",
                     "source_title": f"{source_prefix}{title}".strip(),
-                    "chars": len(md),
-                    "faq_rows": len(usable),
-                    "faq_dropped": len(rows) - len(usable),
-                    "faq_problems": problems[:20],
-                    "skipped": None,
-                    "_markdown": md,
-                }
-            )
+                    "chars": len(md), "faq_rows": len(group),
+                    "faq_dropped": len(rows) - len(usable), "faq_problems": problems[:20],
+                    "skipped": None, "_markdown": md,
+                })
 
     candidates = [p for p in plan if not p["skipped"]]
     live = candidates
@@ -1494,53 +1480,91 @@ async def channeltalk_import(
         "warnings": list(warnings) + ([_coverage_warning(low, len(articles))] if low else []),
     }
 
-    if dry_run:
-        _audit(ctx, "channeltalk_import_dryrun", bot_uid=bot_uid, space_id=space.get("id"), planned=len(live))
-        summary["plan"] = [{k: v for k, v in p.items() if k != "_markdown"} for p in live]
-        summary["note"] = "실제 적재는 dry_run=False 로 다시 호출한다. 그 전에 사용자 승인을 받아라."
-        return summary
-
-    # 제목 → 기존 소스 uid. 같은 제목이면 새 소스를 만들지 않고 그 소스의 새 버전으로 올린다.
-    # 필드명이 경로별로 갈린다. **실측(2026-10-14, FE 경로)**:
-    #   {"sourceUid","sourceName","sourcePath","status","deletedAt","version","folderUid",...}
-    # operator 경로(core/knowledge.py)는 {"source_uid","title",...} 다.
-    # 제목 키가 FE 는 `sourceName` 이라 `title`/`name` 만 보던 코드는 **항상 0건 매칭**이었다
-    # → 재실행마다 중복이 쌓이고, 고객 클라이언트엔 삭제가 없어 치울 수 없다. 실측으로 잡은 결함이다.
-    # 삭제·미사용 소스는 건너뛴다(거기에 새 버전을 올리면 지워진 소스가 되살아난다).
-    existing: dict[str, str] = {}
+    # A title is not an identity. Only a reviewed origin -> UID mapping
+    # may update an existing source. Include target revisions in the digest.
+    targets = target_sources or {}
+    available: dict[str, dict] = {}
+    titles: set[str] = set()
     source_rows = await ctx.backend.list_knowledge_sources(bot_uid)
     for row in source_rows:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or row.get("deletedAt") or row.get("status") in ("UNUSED", "DELETE"):
             continue
-        if row.get("deletedAt") or str(row.get("status") or "").upper() in ("UNUSED", "DELETE"):
-            continue
-        t = str(row.get("sourceName") or row.get("title") or row.get("name") or "").strip()
         uid = row.get("sourceUid") or row.get("source_uid") or row.get("uid")
-        if t and uid and t not in existing:
-            existing[t] = str(uid)
+        titles.add(str(row.get("sourceName") or row.get("title") or row.get("name") or "").strip())
+        if uid:
+            available[str(uid)] = row
 
+    if source_rows and not available:
+        summary["warning"] = "활성 대상이 없거나 소스 형식을 확인할 수 없습니다. 중복 등록에 주의하세요."
+
+    origins: set[str] = set()
+    used_targets: set[str] = set()
+    blocked = False
+    for item in live:
+        if item["kind"] == "article":
+            identity = [space_id, "article", item["channeltalk_id"] or item["source_title"],
+                        item["language"], item["state"] == "draft"]
+        else:
+            identity = [space_id, "faq", item["scope"], item["part"]]
+        origin = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        uid = targets.get(origin)
+        if origin in origins or (uid is not None and uid in used_targets):
+            raise ValidationError("중복된 이관 원본 또는 대상입니다. 계획을 다시 확인하세요.")
+        origins.add(origin)
+        item.update(origin=origin, source_uid=uid, mode="replace" if uid is not None else "create")
+        if uid is not None:
+            current = available.get(uid)
+            if not current or (_stored_scope(current) or "customer") != item["scope"]:
+                raise ValidationError("교체할 소스를 확인할 수 없거나 공개 범위가 다릅니다.")
+            used_targets.add(uid)
+            item["target_version"] = current.get("version")
+            item["target_title"] = current.get("sourceName") or current.get("title")
+        elif item["source_title"] in titles:
+            item["mode"] = "conflict"
+            blocked = True
+        titles.add(item["source_title"])
+    if set(targets) - origins:
+        raise ValidationError("계획에 없는 원본의 대상이 지정되었습니다.")
+
+    # Include actual Markdown, not only titles or byte counts. Never return it.
+    manifest = [ctx.actor_email, bot_uid, space_id, live]
+    digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if dry_run:
+        _audit(ctx, "channeltalk_import_dryrun", bot_uid=bot_uid, space_id=space_id, planned=len(live))
+        summary["plan"] = [{k: v for k, v in item.items() if k != "_markdown"} for item in live]
+        summary["plan_digest"] = digest
+        summary["blocked"] = blocked
+        summary["note"] = ("제목 충돌. 다른 접두사 또는 명시적 target_sources로 다시 미리보세요."
+                           if blocked else "사용자 승인 후 같은 옵션과 plan_digest로 적용하세요.")
+        return summary
+    if blocked or digest != plan_digest:
+        raise ValidationError("이관 자료 또는 대상이 달라졌거나 제목 충돌이 있습니다. 다시 미리보세요.")
+
+    if any(item["scope"] == "internal" for item in live):
+        await _require_scope_support(ctx, bot_uid)
     done: list[dict] = []
     failed: list[dict] = []
-    for p in live:
-        body = {
-            "source_title": p["source_title"],
-            "markdown": p["_markdown"],
-            "file_names": None,
-            "source_uid": existing.get(p["source_title"]),
-        }
+    for item in live:
         try:
-            res = await ctx.backend.ingest_markdown(bot_uid, body)
-        except Exception as exc:  # 한 건 실패로 나머지를 포기하지 않는다
-            failed.append({"source_title": p["source_title"], "error": str(exc)[:200]})
+            result = await _ingest_one(
+                ctx, c, bot_uid, item["source_title"], item["_markdown"],
+                None, item["source_uid"], None, item["scope"],
+            )
+        except ScopeNotAppliedError:
+            # Do not continue sending private content to an incompatible FE.
+            raise
+        except Exception as exc:
+            failed.append({"source_title": item["source_title"], "error": type(exc).__name__})
+            if item["scope"] == "internal":
+                summary["warning"] = "직원용 자료 저장 확인 실패. 후속 이관을 중단했습니다. 실제 범위를 확인하세요."
+                break
             continue
-        done.append(
-            {
-                "source_title": p["source_title"],
-                "kind": p["kind"],
-                "updated": bool(body["source_uid"]),
-                "source_uid": (res or {}).get("source_uid") or body["source_uid"],
-            }
-        )
+        done.append({
+            "source_title": item["source_title"], "kind": item["kind"],
+            "origin": item["origin"], "scope": item["scope"],
+            "updated": item["source_uid"] is not None,
+            "source_uid": _source_uid_of(result) or item["source_uid"],
+        })
 
     _audit(
         ctx,
@@ -1559,16 +1583,7 @@ async def channeltalk_import(
             "created": len(done) - updated,
             "failed": failed,
             "sources": done,
-            # 기존 소스가 있는데 제목 매칭이 0건이면 필드명이 어긋난 것이다. 다음 실행에서
-            # 중복이 쌓이기 전에 알아챌 수 있도록 결과에 남긴다.
-            "existing_sources_seen": len(existing),
+            "existing_sources_seen": len(available),
         }
     )
-    if source_rows and not existing:
-        summary["warning"] = (
-            f"봇에 지식 소스 {len(source_rows)}건이 있는데 제목으로 매칭된 건 0건입니다. "
-            "소스 목록의 제목·uid 필드명이 예상과 다를 수 있습니다(실측 FE 는 sourceName, "
-            "operator 는 title). 재실행하면 중복이 쌓이고 고객 클라이언트엔 삭제가 없으니, 먼저 "
-            "list_knowledge_sources 응답의 키를 확인하세요."
-        )
     return summary

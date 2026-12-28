@@ -5,7 +5,7 @@ at the FE proxy."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -66,7 +66,9 @@ class PatchItemBody(BaseModel):
     title: Optional[str] = None
 
 
-class IngestMarkdownBody(BaseModel):
+class IngestMarkdownBody(BaseModel, extra="forbid"):
+    scope: Literal["customer", "internal"] | None = None
+    upload_receipt: Optional[str] = None
     source_title: str
     markdown: str
     file_refs: Optional[list[dict]] = None
@@ -168,6 +170,8 @@ def create_app() -> FastAPI:
             source_title=body.source_title,
             markdown=body.markdown,
             file_refs=body.file_refs,
+            scope=body.scope,
+            upload_receipt=body.upload_receipt,
             source_uid=body.source_uid,
             start_part=body.start_part,
             resume_token=body.resume_token,

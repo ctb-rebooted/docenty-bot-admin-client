@@ -8,7 +8,7 @@ BE 마스터키도 DB 접속도 없다.
 만료 임박/401 시 loopback 로그인을 자동 재실행해 **무중단으로 재발급**한다(수명 연장 아님).
 
 필요 env:
-- DCTY_FE_BASE: docenty.ai 베이스(기본 https://www.docenty.ai). 로컬/프리뷰 테스트 시 교체.
+- DCTY_FE_BASE: docenty.ai 베이스(기본 https://www.docenty.ai). 배포본은 이 주소로 고정.
 - DCTY_USER_TOKEN: 로그인 토큰(선택). 없으면 ~/.docenty-bot-admin/token 캐시 → 없으면 자동 로그인.
 """
 
@@ -83,7 +83,15 @@ def _raise_for_envelope(d: object, method: str, path: str) -> None:
 
 class FeClient:
     def __init__(self, base_url: str | None = None, token: str | None = None, timeout: float = 60.0) -> None:
-        self.base_url = token_store.check_fe_base(base_url or os.getenv("DCTY_FE_BASE", "https://www.docenty.ai"))
+        # The SDK can pair an explicit test endpoint with its own token.
+        # Environment overrides (including the HTTP adapter) never opt in.
+        if base_url and token and re.fullmatch(
+            r"(?:https?://(?:localhost|127\.0\.0\.1|\[::1\])|https://[a-z0-9.-]+\.test)(?::[0-9]{1,5})?/?",
+            base_url,
+        ):
+            self.base_url = base_url.rstrip("/")
+        else:
+            self.base_url = token_store.check_fe_base(base_url or os.getenv("DCTY_FE_BASE", token_store.FE_ORIGIN))
         # 명시 토큰이 주어지면 그대로 쓰고 자동 재발급을 하지 않는다(테스트/수동 모드).
         # None 이면 token_store 가 캐시/자동로그인으로 유효 토큰을 조달한다.
         self._explicit_token = token
@@ -92,7 +100,7 @@ class FeClient:
     async def _token(
         self, *, force: bool = False, rejected_token: str | None = None
     ) -> str:
-        if self._explicit_token and not force:
+        if self._explicit_token:
             return self._explicit_token
         # browser_login 은 블로킹(loopback 서버 대기) → 이벤트 루프 밖으로.
         if rejected_token is None:

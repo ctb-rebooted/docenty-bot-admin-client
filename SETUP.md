@@ -17,7 +17,8 @@
 2. **설치**
    ```bash
    python3 -m venv .venv
-   ./.venv/bin/pip install -q -e ".[mcp,cli,http]"
+   ./.venv/bin/python -m pip install -q --only-binary=:all: --require-hashes -r requirements-lock.txt
+   ./.venv/bin/python -m pip install -q --no-index --no-build-isolation --no-deps -e .
    ```
 3. **셋업 실행** — 브라우저 로그인이 뜬다:
    ```bash
@@ -31,7 +32,7 @@
 ## 실패 대응
 
 - `bots` 가 비어 있음 → 로그인한 계정에 봇이 없거나 권한이 없다. 다른 도슨티 계정으로 로그인했는지, 워크스페이스 역할(Owner·Manager)을 확인한다.
-- 브라우저가 자동으로 안 열림 → 터미널에 출력된 URL 을 사용자가 수동으로 연다.
+- 브라우저가 자동으로 안 열림 → 기본 브라우저 설정을 확인하고 다시 실행한다. 로그인 주소는 공유하지 않는다.
 - `ModuleNotFoundError` → 3단계를 `.venv/bin/python` 으로 실행했는지 확인(시스템 python 아님).
 
 ## 절대 하지 말 것
