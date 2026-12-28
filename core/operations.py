@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -123,6 +124,22 @@ EXPORT_TRANSCRIPT_CAP = 200     # 대화 1건당 가져올 메시지 수
 EXPORT_MAX_CHATS = 500          # 한 번에 내보낼 대화 수 상한(BE history 상한과 같다)
 
 
+@contextmanager
+def _audit_read(ctx: AdminContext, action: str, bot_uid: str, **details: Any):
+    """Log the verified actor on every exit, including interruptions, without request text."""
+    try:
+        yield details
+    except asyncio.CancelledError:
+        _audit(ctx, action, bot_uid=bot_uid, outcome="cancelled", **details)
+        raise
+    except Exception:
+        _audit(ctx, action, bot_uid=bot_uid, outcome="failed", **details)
+        raise
+    else:
+        outcome = "partial" if details.get("failed") else "success"
+        _audit(ctx, action, bot_uid=bot_uid, outcome=outcome, **details)
+
+
 async def export_chats(ctx: AdminContext, bot_uid: str, limit: int = 50,
                        with_transcript: bool = False) -> dict:
     """대화 목록과 본문을 한 번에 모아 내보낸다.
@@ -137,6 +154,13 @@ async def export_chats(ctx: AdminContext, bot_uid: str, limit: int = 50,
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= EXPORT_MAX_CHATS:
         raise ValidationError(f"limit 은 1~{EXPORT_MAX_CHATS} 사이 정수여야 합니다.")
     await ctx.resolve_actor()
+    with _audit_read(ctx, "export_chats", bot_uid, with_transcript=with_transcript) as record:
+        result = await _export_chats(ctx, bot_uid, limit, with_transcript)
+        record.update(chats=result["count"], failed=result["failed_transcripts"])
+        return result
+
+
+async def _export_chats(ctx: AdminContext, bot_uid: str, limit: int, with_transcript: bool) -> dict:
     await ctx.backend.assert_read(ctx.actor_email, bot_uid)
     chats = await ctx.backend.recent_chats(ctx.actor_email, bot_uid, limit)
     # Even a list response may contain excerpts. Only keep scalar metadata.
@@ -160,8 +184,9 @@ async def export_chats(ctx: AdminContext, bot_uid: str, limit: int = 50,
                 return
             async with sem:
                 try:
-                    row["messages"] = await ctx.backend.chat_transcript(
+                    messages = await ctx.backend.chat_transcript(
                         ctx.actor_email, bot_uid, cid, EXPORT_TRANSCRIPT_CAP)
+                    row["messages"] = (messages or [])[:EXPORT_TRANSCRIPT_CAP]
                 except Exception as e:
                     row["messages"] = []
                     row["transcript_error"] = type(e).__name__
@@ -169,8 +194,6 @@ async def export_chats(ctx: AdminContext, bot_uid: str, limit: int = 50,
 
         await asyncio.gather(*(fill(r) for r in rows))
 
-    _audit(ctx, "export_chats", bot_uid=bot_uid,
-           chats=len(rows), with_transcript=with_transcript, failed=failed)
     return {
         "chats": rows,
         "count": len(rows),
@@ -283,16 +306,18 @@ async def test_answer(ctx: AdminContext, bot_uid: str, question: str) -> dict:
 # ── 이력/통계(진단) — 읽기 전용. authz+조회는 백엔드가 Postgres 안에서 완결(operator 전용) ──
 async def recent_chats(ctx: AdminContext, bot_uid: str, limit: int = 20) -> list[dict]:
     await ctx.resolve_actor()
-    rows = await ctx.backend.recent_chats(ctx.actor_email, bot_uid, limit)
-    _audit(ctx, "recent_chats", bot_uid=bot_uid, count=len(rows or []))
-    return rows
+    with _audit_read(ctx, "recent_chats", bot_uid) as record:
+        rows = await ctx.backend.recent_chats(ctx.actor_email, bot_uid, limit)
+        record["count"] = len(rows or [])
+        return rows
 
 
 async def chat_transcript(ctx: AdminContext, bot_uid: str, chat_id: str, limit: int = 200) -> list[dict]:
     await ctx.resolve_actor()
-    rows = await ctx.backend.chat_transcript(ctx.actor_email, bot_uid, chat_id, limit)
-    _audit(ctx, "chat_transcript", bot_uid=bot_uid, count=len(rows or []))
-    return rows
+    with _audit_read(ctx, "chat_transcript", bot_uid) as record:
+        rows = await ctx.backend.chat_transcript(ctx.actor_email, bot_uid, chat_id, limit)
+        record["count"] = len(rows or [])
+        return rows
 
 
 async def bot_stats(
@@ -305,18 +330,20 @@ async def unresolved_questions(
     ctx: AdminContext, bot_uid: str, limit: int = 50, since: str | None = None
 ) -> list[dict]:
     await ctx.resolve_actor()
-    rows = await ctx.backend.unresolved_questions(ctx.actor_email, bot_uid, limit, since)
-    _audit(ctx, "unresolved_questions", bot_uid=bot_uid, count=len(rows or []))
-    return rows
+    with _audit_read(ctx, "unresolved_questions", bot_uid) as record:
+        rows = await ctx.backend.unresolved_questions(ctx.actor_email, bot_uid, limit, since)
+        record["count"] = len(rows or [])
+        return rows
 
 
 async def unresolved_summary(
     ctx: AdminContext, bot_uid: str, limit: int = 20, since: str | None = None
 ) -> list[dict]:
     await ctx.resolve_actor()
-    rows = await ctx.backend.unresolved_summary(ctx.actor_email, bot_uid, limit, since)
-    _audit(ctx, "unresolved_summary", bot_uid=bot_uid, count=len(rows or []))
-    return rows
+    with _audit_read(ctx, "unresolved_summary", bot_uid) as record:
+        rows = await ctx.backend.unresolved_summary(ctx.actor_email, bot_uid, limit, since)
+        record["count"] = len(rows or [])
+        return rows
 
 
 # ── writes (Owner/Manager) ──
@@ -486,30 +513,29 @@ async def ingest_markdown(
 
     나눠 올린 문서는 "제목 (1/N)" … "제목 (N/N)" 문서 N개가 된다. 첨부 이미지는 1번 조각 문서에 붙는다.
     중간 조각이 실패하면 거기서 멈추고 올라간 조각·실패한 조각 번호·resume_token 을 알려 준다 —
-    같은 원문으로 start_part 와 resume_token 을 주면 그 조각부터 이어 올린다.
-    resume_token 은 원문 지문과 조각 수라서, 원문이 한 글자라도 바뀌면 이어 올리기를 거절한다
-    (나누는 자리가 달라져 내용이 겹치거나 빠지는 것을 막는다).
+    이어 올리려면 같은 계정과 봇에서 제목·원문·공개 범위를 그대로 유지해야 한다.
     """
     if scope is not None:
         _check_scope(scope)
     parts = split_markdown(markdown)
     total = len(parts)
-    token = _resume_token(markdown, total)
     if start_part is not None and (isinstance(start_part, bool) or not isinstance(start_part, int)
                                    or not 1 <= start_part <= total):
         raise ValidationError(f"start_part 는 1~{total} 사이 정수여야 합니다(이 원문은 {total}조각).")
-    if (start_part or 1) > 1 and resume_token != token:
-        raise ValidationError(
-            "start_part 로 이어 올리려면 처음 업로드가 알려 준 resume_token 을 그대로 함께 주세요. "
-            "토큰이 다르면 원문이 바뀐 것이라 같은 자리에서 나뉘지 않습니다 — 이미 올라간 조각을 확인하고 원문을 그대로 다시 주세요."
-        )
     if total > 1 and source_uid is not None:
         # 교체는 문서 하나의 새 버전을 만든다 — 여러 문서로 나뉘면 옛 문서 하나와 새 조각 N개가 어긋난다
         raise ValidationError(
             f"{PART_MAX_BYTES // 1000}KB 를 넘는 문서는 source_uid 교체로 올릴 수 없습니다"
             f"(이 원문은 {total}조각으로 나뉩니다). 옛 문서는 콘솔에서 지우고 새 문서로 올려 주세요."
         )
-    await ctx.resolve_actor()
+    actor = await ctx.resolve_actor()
+    # Consistency check only. Each resumed request still needs its own authorization.
+    token = _resume_token(actor, bot_uid, source_title, markdown, scope, total)
+    if (resume_token is not None or (start_part or 1) > 1) and resume_token != token:
+        raise ValidationError(
+            "재개 정보가 없거나 일치하지 않습니다. 계정·봇·제목·원문·공개 범위와 resume_token을 확인하세요. "
+            "이전 버전의 재개 정보라면 기존 문서와 범위를 먼저 확인하세요."
+        )
     c = await ctx.backend.assert_admin(ctx.actor_email, bot_uid)
     if scope == "internal" and getattr(ctx.backend, "SCOPED_INGEST", True):
         # BE 모드(SCOPED_INGEST=False)는 백엔드가 scope 업로드를 거절하므로 확인하지 않는다 — 엉뚱한 '서버 미지원' 안내를 피한다.
@@ -543,8 +569,8 @@ async def ingest_markdown(
                 e, (httpx.ConnectError, httpx.ConnectTimeout)
             )
             raise BackendError(
-                _split_progress(done, i, total, token, f"{e}", stored=False if refused else None)
-            ) from e
+                _split_progress(done, i, total, token, "전송 실패", stored=False if refused else None)
+            ) from None
         done.append({"part": i, "title": title, "source_uid": _source_uid_of(res), "scope": _stored_scope(res)})
     return {
         "ok": True,
@@ -557,8 +583,13 @@ async def ingest_markdown(
     }
 
 
-def _resume_token(markdown: str, total: int) -> str:
-    return f"{hashlib.sha256(markdown.encode('utf-8')).hexdigest()[:12]}-{total}"
+def _resume_token(
+    actor: str, bot_uid: str, title: str, markdown: str, scope: str | None, total: int,
+) -> str:
+    meta = json.dumps([actor, bot_uid, title, scope, total], ensure_ascii=False)
+    digest = hashlib.sha256(meta.encode("utf-8"))
+    digest.update(markdown.encode("utf-8"))
+    return f"v2-{digest.hexdigest()}"
 
 
 def _source_uid_of(res: object) -> str | None:
@@ -574,7 +605,7 @@ def _split_progress(done: list[dict], failed: int, total: int, token: str, reaso
         ok = f"{done[0]['part']}번 조각은 올라갔습니다"
     else:
         ok = f"{done[0]['part']}~{done[-1]['part']}번 조각은 올라갔습니다"
-    resume = f'같은 원문으로 resume_token="{token}" 과 함께'
+    resume = f'같은 계정·봇·제목·원문·공개 범위로 resume_token="{token}" 과 함께'
     last = failed == total
     if stored is False:
         state = "저장되지 않았습니다"
@@ -625,9 +656,9 @@ async def _ingest_one(
         _audit(ctx, "ingest_markdown", bot_uid=bot_uid, role=c.get("role"), source_title=source_title,
                chars=len(markdown), files=len(file_refs or []), scope=scope, stored_scope=None, outcome="unknown")
         raise BackendError(
-            f"올리는 중 오류가 났습니다({e}). 문서가 이미 저장됐을 수 있고, 공개 범위는 확인되지 않았습니다. "
+            "올리는 중 오류가 났습니다. 문서가 이미 저장됐을 수 있고, 공개 범위는 확인되지 않았습니다. "
             "다시 올리기 전에 list_knowledge_sources 에서 이 제목의 문서와 docMeta.scope 를 확인해 주세요."
-        ) from e
+        ) from None
     stored = _stored_scope(res)
     _audit(
         ctx,
@@ -652,24 +683,23 @@ async def _ingest_one(
 
 
 async def _require_scope_support(ctx: AdminContext, bot_uid: str) -> None:
-    """서버가 공개 범위를 지원하는지 소스 목록으로 확인한다. 지원하는 서버는 범위가 없는 예전 자료에도 docMeta 를 채워 준다
-    (FE scope.ts findSourceScope 와 같은 기준). 확인할 수 없으면 올리지 않는다."""
+    """직원용 전송 전 실제 공개 범위 값이 확인된 서버만 허용한다."""
     try:
         rows = await ctx.backend.list_knowledge_sources(bot_uid)
     except AdminError:
         raise
-    except Exception as e:
-        raise ScopeNotSupportedError(f"공개 범위 지원 여부를 확인하지 못해 직원용 문서를 올리지 않았습니다({e}).") from e
+    except Exception:
+        raise ScopeNotSupportedError("공개 범위 지원 여부를 확인하지 못해 직원용 문서를 올리지 않았습니다.") from None
     rows = [r for r in (rows or []) if isinstance(r, dict)]
     if not rows:
         raise ScopeNotSupportedError(
             "이 봇에 자료가 아직 없어 서버가 직원용(internal) 범위를 지원하는지 확인할 수 없습니다. 아무것도 올리지 않았습니다. "
             "고객에게 보여도 되는 자료를 먼저 하나 올린 뒤 다시 시도해 주세요."
         )
-    if not any(isinstance(r.get("docMeta"), dict) for r in rows):
+    if not any(_stored_scope(r) in SOURCE_SCOPES for r in rows):
         raise ScopeNotSupportedError(
-            "이 서버는 아직 공개 범위(고객용·직원용)를 지원하지 않습니다. 올리면 고객용으로 저장돼 고객 답변에 쓰이므로 "
-            "아무것도 올리지 않았습니다. 도슨티 서버 업데이트 후 다시 시도해 주세요."
+            "소스 목록에서 공개 범위를 확인할 수 없는 경우 직원용 등록을 지원하지 않습니다. "
+            "아무것도 올리지 않았습니다. 서버의 공개 범위 설정을 확인하세요."
         )
 
 

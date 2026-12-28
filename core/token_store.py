@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from core.errors import PrincipalError
+from core.private_files import atomic_write, open_private, private_directory
 
 logger = logging.getLogger("docenty_bot_admin.token")
 
@@ -84,6 +85,18 @@ def is_stale(token: str | None, skew: int = _REFRESH_SKEW_SECONDS) -> bool:
     return time.time() + skew >= exp
 
 
+# A successful browser refresh supersedes the inherited token in this process.
+# Do not publish a refreshed credential to the environment of child processes.
+_superseded_env: str | None = None
+_MAX_TOKEN_BYTES = 16 * 1024
+
+
+def _valid_token_text(value: str) -> bool:
+    # Validate the transport representation only. The server authenticates it.
+    return (0 < len(value) <= _MAX_TOKEN_BYTES and value.isascii()
+            and value.isprintable() and " " not in value)
+
+
 def _read_cached() -> str | None:
     """Prefer an explicit usable env token, then the refreshed file cache.
 
@@ -92,11 +105,23 @@ def _read_cached() -> str | None:
     choosing the environment forever would reopen the browser on every command.
     """
     env_token = (os.getenv("DCTY_USER_TOKEN") or "").strip()
+    if env_token == _superseded_env:
+        env_token = ""
     if env_token and not is_stale(env_token):
         return env_token
-    file_token = (
-        TOKEN_PATH.read_text(encoding="utf-8").strip() if TOKEN_PATH.exists() else ""
-    )
+    try:
+        private_directory(TOKEN_PATH.parent, create=False)
+        with open(TOKEN_PATH, "rb", opener=open_private) as f:
+            data = f.read(_MAX_TOKEN_BYTES + 1)
+        if len(data) > _MAX_TOKEN_BYTES:
+            raise PrincipalError("토큰 캐시 크기를 확인하세요.")
+        file_token = data.decode("ascii").strip()
+        if file_token and not _valid_token_text(file_token):
+            raise PrincipalError("토큰 캐시 형식을 확인하세요.")
+    except FileNotFoundError:
+        file_token = ""
+    except (OSError, UnicodeError):
+        raise PrincipalError("토큰 캐시의 파일 형식과 소유권·권한을 확인하세요.") from None
     return file_token or env_token or None
 
 
@@ -106,27 +131,15 @@ def has_cached_token() -> bool:
 
 
 def _persist(token: str) -> None:
-    # 토큰은 사용자 신원 크레덴셜(getUser JWT)이다. 공유/멀티유저 머신에서 타 로컬 유저가
-    # 읽어 계정을 탈취하지 못하도록 디렉토리 0700 · 파일 0600(소유자 전용)으로 권한을 건다.
-    # write_text 는 umask 의존이라 0644 가 되므로 명시적으로 0600 생성 + chmod 한다.
-    TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    global _superseded_env
+    if not _valid_token_text(token):
+        raise PrincipalError("로그인 응답의 토큰 형식을 확인하세요.")
     try:
-        os.chmod(TOKEN_PATH.parent, 0o700)
+        private_directory(TOKEN_PATH.parent, create=True)
+        atomic_write(TOKEN_PATH, token.encode("ascii"))
     except OSError:
-        pass
-    # 0600 으로 '생성'한 뒤 쓴다(write_text 후 chmod 하면 그 사이 잠깐 world-readable).
-    fd = os.open(TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, token.encode("utf-8"))
-    finally:
-        os.close(fd)
-    # 기존 파일이 이미 느슨한 권한이었을 수 있으니 한 번 더 강제.
-    try:
-        os.chmod(TOKEN_PATH, 0o600)
-    except OSError:
-        pass
-    # 같은 프로세스 내 이후 조회가 파일 대신 env 를 타도록 동기화.
-    os.environ["DCTY_USER_TOKEN"] = token
+        raise PrincipalError("토큰을 안전하게 저장하지 못했습니다. 캐시 폴더와 권한을 확인하세요.") from None
+    _superseded_env = (os.getenv("DCTY_USER_TOKEN") or "").strip() or None
 
 
 def browser_login(log: Callable[[str], None] | None = None) -> str:
@@ -190,7 +203,7 @@ def browser_login(log: Callable[[str], None] | None = None) -> str:
                 self.send_error(404)
                 return
             tokens = parse_qs(parsed.query, keep_blank_values=True).get("jwt", [])
-            if len(tokens) != 1 or not tokens[0].strip():
+            if len(tokens) != 1 or not _valid_token_text(tokens[0]):
                 self.send_error(400, "Expected one nonempty jwt")
                 return
             jwt = tokens[0]

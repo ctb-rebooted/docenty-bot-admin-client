@@ -683,7 +683,7 @@ async def ingest_markdown(
     원문은 나누지 말고 통째로 넘긴다. 큰 문서는 source_uid 교체가 안 된다(콘솔에서 옛 문서를 지우고 새로 올린다).
     나눠 올리면 첨부 이미지는 1번 조각 문서에만 붙는다.
     중간 조각이 실패하면 거기서 멈추고 몇 번 조각부터 이어 올릴지와 resume_token 을 알려 준다 —
-    같은 원문으로 start_part 와 resume_token 을 주면 그 조각부터 올린다(원문이 바뀌면 거절된다).
+    계정·봇·제목·원문·scope를 유지하고 start_part 와 resume_token 을 함께 전달해야 한다.
     이미지 첨부는 upload_media_content의 file_ref와 upload_receipt를 함께 전달한다.
     receipt는 동일 봇·파일에만 유효하며 15분 안에 사용한다. 부분 실패 후 상태 조회 없이 재시도하지 않는다.
     scope: 공개 범위. "customer"(고객용, 고객 답변에 씀) | "internal"(직원용, 고객 답변에 쓰지 않음).

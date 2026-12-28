@@ -5,7 +5,8 @@ import argparse
 import json
 import re
 import sys
-from getpass import getpass
+import warnings
+from getpass import GetPassWarning, getpass
 from pathlib import Path
 
 from core.errors import PrincipalError, ValidationError
@@ -72,7 +73,10 @@ def main() -> None:
             return
         if not sys.stdin.isatty():
             parser.error("로컬 대화형 터미널에서 실행하세요.")
-        pair = [getpass("Access key: ").strip(), getpass("Access secret: ").strip()]
+        # Reject getpass's echoing fallback even on a misconfigured interactive TTY.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            pair = [getpass("Access key: ").strip(), getpass("Access secret: ").strip()]
         if not all(pair):
             parser.error("두 키 모두 입력하세요.")
         store.set_password(_SERVICE, name, json.dumps(pair))

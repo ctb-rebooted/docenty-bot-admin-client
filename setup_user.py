@@ -17,7 +17,6 @@ import argparse
 import json
 import os
 import sys
-from tempfile import NamedTemporaryFile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,28 +34,12 @@ def _config_path() -> Path:
     return Path.home() / ".config/Claude/claude_desktop_config.json"
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    # Temporary files and backups can contain credentials for other servers.
-    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-        try:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        except Exception:
-            f.close()
-            tmp.unlink(missing_ok=True)
-            raise
-    try:
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
 def _write_config(fe_base: str) -> Path:
     """Claude Desktop 설정에 docenty-bot-admin 항목을 병합 기록.
     env 는 DCTY_FE_BASE 만 — 토큰(DCTY_USER_TOKEN)은 ~/.docenty-bot-admin/token 에서 런타임에 자동 로드된다.
     (마스터키/DB URI 를 config 에 넣지 않는다 = operator 와 분리.)"""
+    from core.private_files import atomic_write
+
     entry = {
         "command": sys.executable,  # 이 스크립트를 실행한 인터프리터(= .venv/bin/python 권장)
         "args": [str(HERE / "server.py")],
@@ -75,16 +58,16 @@ def _write_config(fe_base: str) -> Path:
         return path
     servers["docenty-bot-admin"] = entry
     if original is not None:
-        _atomic_write(path.with_suffix(".json.docenty.bak"), original)
-    _atomic_write(path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
+        atomic_write(path.with_suffix(".json.docenty.bak"), original)
+    atomic_write(path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
     return path
 
 
-async def _verify() -> None:
+async def _verify(token: str) -> None:
     """로그인 검증 — whoami + 내 봇 목록 출력(gui_login._verify 와 동일 경로)."""
     from core.fe_client import FeClient
 
-    fe = FeClient()
+    fe = FeClient(token=token)
     me = await fe.me()
     print(f"\n✅ 로그인 성공 — {me.get('email')} / 워크스페이스 {len(me.get('workspaces', []))}개")
     bots = await fe.my_bots()
@@ -104,17 +87,17 @@ def main() -> int:
     os.environ["DCTY_FE_BASE"] = fe_base
     print(f"▶ 대상 서버: {fe_base}")
 
-    # 1) 브라우저 로그인 → 토큰 저장(+DCTY_USER_TOKEN 세팅)
+    # 1) 브라우저 로그인 → 토큰을 전용 캐시에 저장
     from core.token_store import browser_login
 
     print("▶ 브라우저가 열립니다. 도슨티(Google/Kakao)로 로그인 후 승인하세요…")
-    browser_login(log=print)
+    token = browser_login(log=print)
 
     # 2) 검증
     import asyncio
 
     try:
-        asyncio.run(_verify())
+        asyncio.run(_verify(token))
     except Exception as e:  # noqa: BLE001 — 사용자에게 원인만 보여주면 충분
         print(f"❌ 로그인 검증 실패: {e}")
         return 1

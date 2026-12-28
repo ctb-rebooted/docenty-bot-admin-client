@@ -9,6 +9,7 @@ from typing import Literal, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -85,6 +86,25 @@ def create_app() -> FastAPI:
     assert_no_operator_env()  # fail-closed at boot
     app = FastAPI(title="Docenty Bot Admin API", version="0.2.0")
 
+    @app.middleware("http")
+    async def private_responses(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def _invalid_request(_: Request, exc: RequestValidationError):
+        # The default errors can echo the entire input (including credentials).
+        # Keep the error category and location, never values or arbitrary keys.
+        detail = []
+        for error in exc.errors()[:10]:
+            loc = error.get("loc", ())
+            if error["type"] == "extra_forbidden":
+                loc = loc[:-1]
+            detail.append({"loc": loc, "type": error["type"], "msg": "Invalid request field"})
+        return JSONResponse(status_code=422, content={"detail": detail})
+
     @app.exception_handler(AdminError)
     async def _admin_err(_: Request, exc: AdminError):
         return JSONResponse(status_code=status_for(exc), content={"error": str(exc)})
@@ -102,9 +122,15 @@ def create_app() -> FastAPI:
         status = code if 400 <= code < 500 else 502
         return JSONResponse(status_code=status, content={"error": "upstream error"})
 
+    @app.exception_handler(httpx.RequestError)
+    async def _transport_error(_: Request, exc: httpx.RequestError):
+        return JSONResponse(status_code=502, content={"error": "upstream unavailable"})
+
     @app.exception_handler(Exception)
     async def _unhandled(_: Request, exc: Exception):
-        return JSONResponse(status_code=500, content={"error": "internal error"})
+        # Starlette's last-resort handler runs outside application middleware.
+        return JSONResponse(status_code=500, content={"error": "internal error"},
+                            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.get("/v1/me")
     async def me(tok: str = Depends(_bearer)):
