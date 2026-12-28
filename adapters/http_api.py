@@ -71,6 +71,8 @@ class IngestMarkdownBody(BaseModel):
     markdown: str
     file_refs: Optional[list[dict]] = None
     source_uid: Optional[str] = None
+    start_part: Optional[int] = None
+    resume_token: Optional[str] = None
 
 
 class UploadMediaBody(BaseModel):
@@ -167,6 +169,8 @@ def create_app() -> FastAPI:
             markdown=body.markdown,
             file_refs=body.file_refs,
             source_uid=body.source_uid,
+            start_part=body.start_part,
+            resume_token=body.resume_token,
         )
 
     @app.post("/v1/bots/{bot}/knowledge/media")

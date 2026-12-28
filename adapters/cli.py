@@ -16,6 +16,7 @@ from core import operations, token_store
 from core.audit import file_sink
 from core.context import build_context, operator_env_present
 from core.errors import AdminError
+from core.md_split import split_markdown
 from core.skill_workflow import validate_workflow
 
 app = typer.Typer(add_completion=False, help="Docenty bot admin CLI")
@@ -323,6 +324,8 @@ def k_ingest_md(
     title: str = typer.Option(..., "--title", help="소스 제목(지식 목록에 표시)"),
     file: str = typer.Option(..., "--file", help="인제스트할 Markdown 파일 경로"),
     source_uid: Optional[str] = typer.Option(None, "--source-uid", help="기존 소스 uid(재인제스트 시 동일값 → 교체)"),
+    start_part: Optional[int] = typer.Option(None, "--start-part", help="나눠 올리다 멈춘 경우 이어 올릴 조각 번호"),
+    resume_token: Optional[str] = typer.Option(None, "--resume-token", help="멈췄을 때 안내된 resume_token"),
     apply: bool = typer.Option(False, "--apply"),
     token: Optional[str] = TokenOpt,
     backend: Optional[str] = BackendOpt,
@@ -336,6 +339,7 @@ def k_ingest_md(
     #  - a content preview so they can eyeball the text before committing
     #  - a plain-language note that committing re-indexes RAG (answers change after)
     preview_len = 280
+    n_parts = len(split_markdown(markdown))
     content_preview = markdown.strip().replace("\n", " ")
     if len(content_preview) > preview_len:
         content_preview = content_preview[:preview_len] + " …"
@@ -345,7 +349,11 @@ def k_ingest_md(
             "bot_uid": bot_uid,
             "title": title,
             "file": str(md_path),
-            "mode": ("교체(replace 기존 소스)" if source_uid else "신규 소스 생성(create)"),
+            "mode": (
+                "교체(replace 기존 소스)" if source_uid
+                else f"신규 소스 {n_parts}개로 나눠 생성(300KB 초과)" if n_parts > 1
+                else "신규 소스 생성(create)"
+            ),
             "target_source_uid": source_uid or "(신규)",
             "chars": len(markdown),
             "content_preview": content_preview,
@@ -357,6 +365,7 @@ def k_ingest_md(
             operations.ingest_markdown(
                 _ctx(token, backend), bot_uid,
                 source_title=title, markdown=markdown, source_uid=source_uid,
+                start_part=start_part, resume_token=resume_token,
             )
         ),
         json,

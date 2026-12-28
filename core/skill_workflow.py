@@ -399,12 +399,8 @@ _BLOCKED_HOST_SUFFIXES = (".internal", ".local", ".localhost", ".svc", ".cluster
 def _assert_public_endpoint(name: str, endpoint: Any) -> None:
     """스킬 도구가 **공개 인터넷 주소만** 부르게 한다.
 
-    BE 는 스킬 엔드포인트를 IP 제한 없이 호출하고 응답 본문을 봇 모델에 돌려준다.
-    그래서 엔드포인트가 사설망·루프백·링크로컬이면 그 서버 안쪽을 읽는 통로가 된다 —
-    특히 `169.254.169.254`/`metadata.google.internal` 은 헤더 하나(Metadata-Flavor)로
-    서비스 계정 토큰을 내준다. 근본 방어는 BE(호출 시점 DNS 해석 후 IP 검사)에 있어야
-    하고 이건 MCP 로 들어오는 경로만 막는 앞단이다. DNS 로 사설 IP 를 가리키는 도메인은
-    여기서 못 막는다.
+    사설망·루프백·링크로컬·내부 도메인을 가리키는 엔드포인트는 저장 전에 거절한다.
+    서버도 호출 시점에 같은 검사를 하며, 이 함수는 잘못된 설정을 일찍 알려 주는 앞단이다.
     """
     import ipaddress
 

@@ -1,6 +1,6 @@
 [project]
 name = "docenty-bot-admin-client"
-version = "0.4.12"
+version = "0.4.13"
 description = "Docenty bot admin client — user-token CLI, HTTP API, MCP adapter, and Python SDK"
 requires-python = ">=3.13"
 dependencies = [

@@ -6,13 +6,17 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import hashlib
 import os
 import re
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
+
 from core import metrics
 from core.context import AdminContext
+from core.md_split import PART_MAX_BYTES, split_markdown
 from core.errors import (
     AdminError,
     AuthzError,
@@ -460,11 +464,130 @@ async def ingest_markdown(
     source_uid: str | None = None,
     upload_receipt: str | None = None,
     scope: str | None = None,
+    start_part: int | None = None,
+    resume_token: str | None = None,
 ) -> dict:
+    """Markdown 을 봇 지식에 올린다. PART_MAX_BYTES 를 넘는 새 문서는 제목 경계로 나눠 차례로 올린다.
+
+    나눠 올린 문서는 "제목 (1/N)" … "제목 (N/N)" 문서 N개가 된다. 첨부 이미지는 1번 조각 문서에 붙는다.
+    중간 조각이 실패하면 거기서 멈추고 올라간 조각·실패한 조각 번호·resume_token 을 알려 준다 —
+    같은 원문으로 start_part 와 resume_token 을 주면 그 조각부터 이어 올린다.
+    resume_token 은 원문 지문과 조각 수라서, 원문이 한 글자라도 바뀌면 이어 올리기를 거절한다
+    (나누는 자리가 달라져 내용이 겹치거나 빠지는 것을 막는다).
+    """
     if scope is not None:
         _check_scope(scope)
+    parts = split_markdown(markdown)
+    total = len(parts)
+    token = _resume_token(markdown, total)
+    if start_part is not None and (isinstance(start_part, bool) or not isinstance(start_part, int)
+                                   or not 1 <= start_part <= total):
+        raise ValidationError(f"start_part 는 1~{total} 사이 정수여야 합니다(이 원문은 {total}조각).")
+    if (start_part or 1) > 1 and resume_token != token:
+        raise ValidationError(
+            "start_part 로 이어 올리려면 처음 업로드가 알려 준 resume_token 을 그대로 함께 주세요. "
+            "토큰이 다르면 원문이 바뀐 것이라 같은 자리에서 나뉘지 않습니다 — 이미 올라간 조각을 확인하고 원문을 그대로 다시 주세요."
+        )
+    if total > 1 and source_uid is not None:
+        # 교체는 문서 하나의 새 버전을 만든다 — 여러 문서로 나뉘면 옛 문서 하나와 새 조각 N개가 어긋난다
+        raise ValidationError(
+            f"{PART_MAX_BYTES // 1000}KB 를 넘는 문서는 source_uid 교체로 올릴 수 없습니다"
+            f"(이 원문은 {total}조각으로 나뉩니다). 옛 문서는 콘솔에서 지우고 새 문서로 올려 주세요."
+        )
     await ctx.resolve_actor()
     c = await ctx.backend.assert_admin(ctx.actor_email, bot_uid)
+    if scope == "internal" and getattr(ctx.backend, "SCOPED_INGEST", True):
+        # BE 모드(SCOPED_INGEST=False)는 백엔드가 scope 업로드를 거절하므로 확인하지 않는다 — 엉뚱한 '서버 미지원' 안내를 피한다.
+        # 범위를 모르는 서버는 scope 를 버리고 고객용으로 저장·벡터화까지 끝낸다 — 사후 확인으로는 노출을 못 막으므로 올리기 전에 막는다
+        await _require_scope_support(ctx, bot_uid)
+    if total == 1:
+        return await _ingest_one(ctx, c, bot_uid, source_title, markdown, file_refs, source_uid, upload_receipt, scope)
+
+    done: list[dict] = []
+    for i in range(start_part or 1, total + 1):
+        title = f"{source_title} ({i}/{total})"
+        # 첨부 이미지는 첫 조각에만 붙인다 — 업로드 확인 정보(receipt)가 파일 목록 전체와 정확히 맞아야 한다
+        refs, receipt = (file_refs, upload_receipt) if i == 1 else (None, None)
+        try:
+            res = await _ingest_one(ctx, c, bot_uid, title, parts[i - 1], refs, None, receipt, scope)
+        except ScopeNotAppliedError as e:
+            raise ScopeNotAppliedError(_split_progress(done, i, total, token, f"{e}", stored=True)) from e
+        except (PrincipalError, AuthzError, NotFoundError, ValidationError) as e:
+            # 서버가 거절한 요청(권한·검증·없는 봇): 이 조각은 저장되지 않았다
+            raise type(e)(_split_progress(done, i, total, token, f"{e}", stored=False)) from e
+        except asyncio.CancelledError:
+            # 호출이 취소됐다(호스트 시간 제한 등) — 응답으로 알릴 수 없으니 진행 상황을 감사 기록에 남기고 그대로 취소한다
+            _audit(ctx, "ingest_markdown_split_cancelled", bot_uid=bot_uid, role=c.get("role"),
+                   source_title=source_title, parts=total, uploaded=[d["part"] for d in done], in_flight=i,
+                   resume_token=token)
+            raise
+        except Exception as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            # 4xx 와 연결 자체가 안 된 경우는 서버가 받지 않았다. 시간 초과·5xx 는 저장됐을 수 있다
+            refused = (isinstance(status, int) and 400 <= status < 500) or isinstance(
+                e, (httpx.ConnectError, httpx.ConnectTimeout)
+            )
+            raise BackendError(
+                _split_progress(done, i, total, token, f"{e}", stored=False if refused else None)
+            ) from e
+        done.append({"part": i, "title": title, "source_uid": _source_uid_of(res), "scope": _stored_scope(res)})
+    return {
+        "ok": True,
+        "split": True,
+        "parts": total,
+        "uploaded": done,
+        "bytes": len(markdown.encode("utf-8")),
+        "part_max_bytes": PART_MAX_BYTES,
+        "resume_token": token,
+    }
+
+
+def _resume_token(markdown: str, total: int) -> str:
+    return f"{hashlib.sha256(markdown.encode('utf-8')).hexdigest()[:12]}-{total}"
+
+
+def _source_uid_of(res: object) -> str | None:
+    if not isinstance(res, dict):
+        return None
+    return res.get("sourceUid") or res.get("source_uid")
+
+
+def _split_progress(done: list[dict], failed: int, total: int, token: str, reason: str, *, stored: bool | None) -> str:
+    if not done:
+        ok = "이번 호출에서 올라간 조각은 없습니다"
+    elif len(done) == 1:
+        ok = f"{done[0]['part']}번 조각은 올라갔습니다"
+    else:
+        ok = f"{done[0]['part']}~{done[-1]['part']}번 조각은 올라갔습니다"
+    resume = f'같은 원문으로 resume_token="{token}" 과 함께'
+    last = failed == total
+    if stored is False:
+        state = "저장되지 않았습니다"
+        tail = f"원인을 고친 뒤 {resume} start_part={failed} 를 주면 이어 올립니다."
+    elif stored is True:
+        state = "저장됐지만 공개 범위가 요청과 다릅니다"
+        fix = "set_source_scope 로 이 조각의 범위를 고쳐 주세요"
+        tail = f"{fix}. 남은 조각은 없습니다." if last else f"{fix}. 남은 조각은 {resume} start_part={failed + 1} 를 주면 이어 올립니다."
+    else:
+        state = "저장됐는지 확인되지 않았습니다"
+        found = "있으면 남은 조각은 없습니다" if last else f"있으면 start_part={failed + 1}"
+        tail = (f"list_knowledge_sources 에서 '({failed}/{total})' 문서가 있는지 먼저 확인하고, {found}, "
+                f"없으면 start_part={failed} 로 {resume} 다시 올려 주세요. "
+                "확인 없이 처음부터 다시 올리면 같은 조각이 두 번 생깁니다.")
+    return f"{total}조각 중 {failed}번 조각에서 멈췄습니다({reason}). {ok}. {failed}번 조각은 {state}. {tail}"
+
+
+async def _ingest_one(
+    ctx: AdminContext,
+    c: dict,
+    bot_uid: str,
+    source_title: str,
+    markdown: str,
+    file_refs: list[dict] | None,
+    source_uid: str | None,
+    upload_receipt: str | None,
+    scope: str | None,
+) -> dict:
     body = {
         "source_title": source_title,
         "markdown": markdown,
@@ -475,14 +598,10 @@ async def ingest_markdown(
         body["upload_receipt"] = upload_receipt
     if scope is not None:
         body["scope"] = scope
-    if scope == "internal" and getattr(ctx.backend, "SCOPED_INGEST", True):
-        # BE 모드(SCOPED_INGEST=False)는 백엔드가 scope 업로드를 거절하므로 확인하지 않는다 — 엉뚱한 '서버 미지원' 안내를 피한다.
-        # 범위를 모르는 서버는 scope 를 버리고 고객용으로 저장·벡터화까지 끝낸다 — 사후 확인으로는 노출을 못 막으므로 올리기 전에 막는다
-        await _require_scope_support(ctx, bot_uid)
     try:
         res = await ctx.backend.ingest_markdown(bot_uid, body)
-    except (PrincipalError, AuthzError, NotFoundError, ValidationError):
-        raise  # 서버가 거절한 요청 — 저장되지 않았다
+    except (PrincipalError, AuthzError, NotFoundError, ValidationError, httpx.ConnectError, httpx.ConnectTimeout):
+        raise  # 서버가 거절했거나 연결조차 안 된 요청 — 저장되지 않았다
     except Exception as e:
         status = getattr(getattr(e, "response", None), "status_code", None)
         if scope is None or (isinstance(status, int) and 400 <= status < 500):
