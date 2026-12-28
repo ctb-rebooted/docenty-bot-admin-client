@@ -1,6 +1,6 @@
 [project]
 name = "docenty-bot-admin-client"
-version = "0.4.13"
+version = "0.4.14"
 description = "Docenty bot admin client — user-token CLI, HTTP API, MCP adapter, and Python SDK"
 requires-python = ">=3.13"
 dependencies = [
@@ -15,6 +15,28 @@ dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0"]
 
 [project.scripts]
 dcty-admin = "adapters.cli:app"
+
+# 더블클릭 설치기 전용 그룹. setup-user.* 가 프로젝트 자체를 `--no-build-isolation` 으로 설치할 때 쓰는
+# 빌드 백엔드(setuptools)를 uv.lock 에 해시와 함께 고정해 두려고 둔다(빌드 격리면 pip 가 미고정으로 내려받는다).
+# uv run(플러그인 경로)은 기본 그룹(dev)만 깔므로 이 그룹은 설치하지 않는다.
+# 주의: [build-system] 을 넣지 말 것 — 넣으면 uv 가 프로젝트를 virtual 이 아니라 editable 로 빌드하게 되어
+# 플러그인 첫 실행 때 빌드 백엔드를 lock 밖에서 내려받는다. pip 는 [build-system] 이 없으면 setuptools 를 쓴다.
+[dependency-groups]
+installer = ["setuptools>=77"]
+
+# Intel Mac 지원. mcp → pyjwt[crypto] → cryptography 인데, cryptography 49 부터 macOS 휠이
+# arm64 전용이라 Intel Mac 은 휠이 없다(설치기는 --only-binary 라 실패, uv 는 Rust 소스 빌드 시도).
+# 48.0.1 이 macosx_10_9_universal2 휠을 내는 마지막 버전 → Intel Mac 에만 고정하고 나머지는 최신 유지.
+# uv 는 마커가 다른 두 제약을 보고 lock 을 플랫폼별로 갈라(fork) 둘 다 해시와 함께 기록한다.
+# required-environments: lock 이 아래 플랫폼용 휠을 갖도록 강제 — 휠만 내는 패키지가 플랫폼을 빠뜨리면
+# lock 이 조용히 넘어가지 않고 실패한다. (sdist 가 있는 패키지는 이것만으론 못 잡으므로 빌드 단계의
+# _check_lock_wheels 가 휠 유무를 직접 다시 검사한다.)
+# exclude-newer: 빌드 시각 - 쿨다운 일수(기본 7일, DCTY_LOCK_COOLDOWN_DAYS 로 변경 가능 — 공급망 쿨다운). 상대값("1 week")이 아니라 빌드 때 계산한
+# 절대 시각을 적는다 — lock 에 기록되는 값과 같아서 `uv sync --locked`/`uv lock --check` 가 재해결하지 않는다.
+[tool.uv]
+exclude-newer = "2026-12-21T05:43:39Z"
+constraint-dependencies = ["cryptography==48.0.1; sys_platform == 'darwin' and platform_machine == 'x86_64'", "cryptography>=49; sys_platform != 'darwin' or platform_machine != 'x86_64'"]
+required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'", "sys_platform == 'darwin' and platform_machine == 'x86_64'", "sys_platform == 'win32' and platform_machine == 'AMD64'", "sys_platform == 'linux' and platform_machine == 'x86_64'", "sys_platform == 'linux' and platform_machine == 'aarch64'"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -4,7 +4,7 @@ docenty.ai 계정으로 내 챗봇의 **스킬·지식·설정·분석**을 자�
 관리하는 관리자 클라이언트입니다. 본인 계정 토큰만 사용하며, 운영자 마스터키나 DB 접근
 코드는 들어있지 않습니다(다른 워크스페이스 데이터엔 접근 불가).
 
-## 빠른 시작 — 설치 방법 2가지
+## 빠른 시작 — 설치 방법 3가지
 
 > 먼저 브라우저에서 **https://www.docenty.ai** 에 로그인해 두세요(워크스페이스 Owner·Manager 계정).
 > 설치 중 열리는 로그인 창도 같은 주소(www.docenty.ai)입니다.
@@ -20,6 +20,7 @@ docenty.ai 계정으로 내 챗봇의 **스킬·지식·설정·분석**을 자�
 자동으로 ① 가상환경 생성 → ② 설치 → ③ 브라우저에서 docenty 로그인 →
 ④ Claude Desktop 자동 등록까지 끝납니다. 끝나면 **Claude Desktop 을 완전히 종료 후
 재시작**하세요. (단계별 안내: `SETUP.md`)
+이 PC 에 OpenAI Codex(`codex` 명령)가 깔려 있으면 Codex 에도 자동 등록합니다.
 
 ### ⒝ Claude Code 사용자: 플러그인 설치
 
@@ -33,18 +34,32 @@ Claude Code 에서 마켓플레이스를 한 번 추가하고 플러그인을 �
 새 버전을 자동으로 받으려면 `/plugin` → Marketplaces 에서 `docenty` 의 자동 업데이트를 켜세요.
 
 MCP 서버가 `uv`(https://docs.astral.sh/uv/)로 기동됩니다(최초 실행 시 의존성과
-Python 3.13 을 자동으로 받습니다). 토큰은 최초 도구 사용 시 브라우저 로그인으로 발급됩니다.
+필요하면 Python 3.13+ 을 자동으로 받습니다). 토큰은 최초 도구 사용 시 브라우저 로그인으로 발급됩니다.
+
+### ⒞ OpenAI Codex 사용자: 플러그인 설치
+
+Codex CLI·IDE 확장·데스크톱 앱은 같은 설정(`~/.codex/config.toml`)을 씁니다. 터미널에서:
+
+```
+codex plugin marketplace add ctb-rebooted/docenty-bot-admin-client
+codex plugin add docenty-bot-admin@docenty
+```
+
+⒝ 와 같이 `uv` 가 필요합니다. 새 버전은 `codex plugin marketplace upgrade docenty` 후
+위 `codex plugin add` 줄을 다시 실행하면 받습니다.
+플러그인 레포가 비공개인 동안에는 이 PC 의 git 이 GitHub 레포에 접근할 수 있어야 합니다
+(SSH 키 또는 HTTPS 자격증명). 이미 ⒜ 로 설치해 Codex 에 자동 등록됐다면 이 단계는 필요 없습니다.
 
 ## 지원 OS · 사전 준비물
 
 | OS | 더블클릭 런처 | 필요 |
 |----|--------------|------|
-| macOS | `setup-user.command` | Python 3.x · Claude Desktop |
-| Windows | `setup-user.bat` | Python 3.x · Claude Desktop |
-| Linux | `bash setup-user.command` | Python 3.x |
+| macOS — Apple Silicon(11+) · Intel(10.15+) | `setup-user.command` | Python 3.13+ · Claude Desktop |
+| Windows x64 | `setup-user.bat` | Python 3.13+ · Claude Desktop |
+| Linux x86_64 · aarch64 (glibc 2.28+) | `bash setup-user.command` | Python 3.13+ |
 
 - 공통: **docenty.ai 계정**(워크스페이스 Owner/Manager 권한).
-- 플러그인(⒝) 경로만: **uv**.
+- 플러그인(⒝·⒞) 경로만: **uv**. ⒞ 는 **Codex**(`codex` 명령)도 필요합니다.
 - 자격증명은 설치 중 브라우저 로그인으로 발급되며, 설정 파일·저장소엔 토큰을 넣지 않습니다.
 
 ## 이 도구로 할 수 있는 것 (기능 개요)
@@ -69,11 +84,11 @@ Python 3.13 을 자동으로 받습니다). 토큰은 최초 도구 사용 시 �
 
 - 전송 대상: DCTY_FE_BASE (기본 https://www.docenty.ai)
 - 토큰 저장: ~/.docenty-bot-admin/token (로컬 파일)
-- 감사 로그: 실행 디렉터리의 dcty_mcp_audit.log (로컬)
+- 감사 로그: ~/.docenty-bot-admin/audit.log (로컬, 소유자 전용, 프롬프트 원문 대신 길이만)
 
 ## Claude 디렉터리(마켓스토어) 상태
 
-지금은 **사내 배포**로 씁니다 — 위 ⒜ zip 더블클릭, 또는 ⒝ 플러그인 레포(`ctb-rebooted/docenty-bot-admin-client`).
+지금은 **사내 배포**로 씁니다 — 위 ⒜ zip 더블클릭, 또는 ⒝·⒞ 플러그인 레포(`ctb-rebooted/docenty-bot-admin-client`).
 Claude **공식 디렉터리** 공개 등록은 준비 중입니다(공개 후 검색·원클릭 설치 예정).
 
 ---
@@ -83,7 +98,8 @@ Claude **공식 디렉터리** 공개 등록은 준비 중입니다(공개 후 �
 ## 고급: 소스에서 직접 설치
 
 ```bash
-pip install -e ".[cli,http,mcp]"
+python -m pip install --only-binary=:all: --require-hashes -r requirements-lock.txt   # 버전·해시 고정 의존성
+python -m pip install --no-deps --no-index --no-build-isolation -e .
 ```
 
 ## 로그인 & 인증

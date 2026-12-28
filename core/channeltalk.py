@@ -51,6 +51,7 @@ ALF 를 쓰던 고객이 우리 쪽으로 넘어올 때, 그 고객의 지식을
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import base64
 import html
 import io
@@ -60,9 +61,15 @@ import re
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from typing import Any, Iterable
 
 import httpx
+
+try:  # zipfile 처럼 선택 모듈로 다룬다(lzma 없이 빌드된 파이썬이 있다).
+    import lzma
+except ImportError:  # pragma: no cover
+    lzma = None  # type: ignore[assignment]
 
 from core.errors import BackendError, PrincipalError, ValidationError
 
@@ -86,10 +93,17 @@ _PAGE = 100
 _MAX_PAGES = 200
 
 MIGRATABLE = (
-    "도큐먼트 아티클 - 발행분(published) + 비공개분(unpublished). 요약·부제 포함",
-    "편집 중 초안(draft) - `include_drafts=True` 일 때만. 리비전 경로를 타므로 "
+    "도큐먼트 아티클 - 기본은 발행분(published)만, 고객용으로. 요약·부제 포함",
+    (
+        "비공개분(unpublished)·상태 미확인 아티클 - `include_private=True` 일 때만, **직원용(internal)**으로"
+        "(고객 답변에 쓰지 않는다). 소스 제목에 `(직원용)` 이 붙는다"
+    ),
+    "편집 중 초안(draft) - `include_drafts=True` 일 때만, **직원용(internal)**으로. 리비전 경로를 타므로 "
     "**아티클당 요청이 한 번 더** 든다(아티클 1,000건이면 2분쯤 더 걸린다)",
-    "FAQ(대표질문 + 추가질문 최대 10개 + 답변) — 고객이 내린 JSONL/XLSX 파일로",
+    (
+        "FAQ(대표질문 + 추가질문 최대 10개 + 답변) — 고객이 내린 JSONL/XLSX 파일로. publishState 가 "
+        "published 인 행만 고객용, 나머지는 `include_private=True` 일 때 `FAQ (직원용)` 으로"
+    ),
 )
 
 NOT_MIGRATABLE = (
@@ -227,8 +241,7 @@ class DocumentsClient:
                     # 가장 흔한 원인이 required 파라미터 누락이다. 일반 메시지로 묻으면
                     # 호출자가 무엇이 빠졌는지 알 수 없다.
                     raise BackendError(
-                        f"채널톡이 요청을 거부했습니다(400): GET {path} params={sorted(clean)}. "
-                        f"응답: {r.text[:200]}"
+                        f"채널톡이 요청을 거부했습니다(400): GET {path} params={sorted(clean)}."
                     )
                 if r.status_code == 404:
                     raise BackendError(
@@ -237,14 +250,15 @@ class DocumentsClient:
                     )
                 if r.status_code >= 400:
                     raise BackendError(
-                        f"채널톡 Documents API 오류 GET {path} -> {r.status_code}: {r.text[:200]}"
+                        f"채널톡 Documents API 오류 GET {path} -> {r.status_code}"
                     )
                 try:
                     return r.json()
                 except ValueError as exc:
-                    head = (r.text or "").strip()[:120].replace("\n", " ")
+                    # 응답 본문은 싣지 않는다 — 오류 문구는 모델·사용자·로그로 흘러가고, 본문에
+                    # 고객 문서 내용이나 업스트림 내부 정보가 섞일 수 있다. 상태 코드와 경로면 충분하다.
                     raise BackendError(
-                        f"채널톡이 JSON 이 아닌 응답을 반환했습니다 (GET {path} -> {r.status_code}): {head}"
+                        f"채널톡이 JSON 이 아닌 응답을 반환했습니다 (GET {path} -> {r.status_code})"
                     ) from exc
         # 마지막 상태를 싣는다. 이게 없으면 '레이트리밋이라 잠시 뒤 재시도' 와 '채널톡 장애' 가
         # 같은 문장으로 보여 운영자가 원인을 못 가린다(실측).
@@ -370,6 +384,7 @@ class DocumentsClient:
         - 언어: `language` 를 주면 그것만, 안 주면 스페이스의 `supportedLanguages` 전부.
         - 상태: `published` 와 `unpublished` 를 **명시해 두 번** 부른다. `state` 가 단일값
           enum 이라 한 번에 둘 다 못 받고, 서버 기본값이 무엇인지 스펙에 없다.
+        - 응답 항목에 `state` 가 없으면 받아 온 쿼리의 state 로 채운다(응답 값이 있으면 그대로 둔다).
         - 중복 제거 키는 **`(id, language)`** 다. `id` 만 쓰면 다국어 스페이스에서 두 번째
           언어가 사라진다.
         - `id` 가 없는 아티클은 버리지 않고 `(slug, language)` 로, 그것도 없으면 수집 순번으로
@@ -387,7 +402,9 @@ class DocumentsClient:
                     if not key:
                         no_id += 1
                         key = f"slug:{a.get('slug')}" if a.get("slug") else f"seq:{state}:{i}"
-                    merged.setdefault((key, lang), a)
+                    # 응답에 state 가 없으면 **어느 state 쿼리로 받았는지**로 채운다. 응답 값이 있으면 그게 이긴다
+                    # (unpublished·draft 라고 오면 그대로 — fail closed). 원본 dict 는 건드리지 않는다.
+                    merged.setdefault((key, lang), {**a, "state": a.get("state") or state})
         if no_id:
             warnings.append(
                 f"id 가 없는 아티클 {no_id}건을 slug·순번으로 갈라 담았습니다. "
@@ -914,13 +931,54 @@ def _normalize_faq_row(raw: dict) -> dict:
     }
 
 
+# ── 입력 상한 ────────────────────────────────────────────────────────────────
+# 고객이 넘긴 파일은 신뢰하지 않는다. 채널톡 FAQ 다운로드는 1회 최대 1만건이고(1만건
+# XLSX 회귀 테스트가 이 상한에서 돈다), 상한은 그 2배 여유를 둔다. 넘으면 조용히 자르지
+# 않고 ValidationError 로 거절한다 — 일부만 적재되면 "다 들어갔다" 로 오해한다.
+MAX_FAQ_BYTES = 16 * 1024 * 1024  # 파일 자체(JSONL 원문 또는 XLSX 압축본)
+MAX_FAQ_ROWS = 20_000  # JSONL 비어 있지 않은 줄 / XLSX 시트 행(헤더 1행은 별도 허용)
+MAX_FAQ_COLUMNS = 256  # XLSX 열 인덱스 상한 — 조작된 셀 참조("ZZZZZZZZ1")로 거대한 범위를 만들지 못하게
+MAX_XLSX_MEMBERS = 512  # zip 안 항목 수
+MAX_XLSX_BYTES = 64 * 1024 * 1024  # zip 항목 압축 해제 크기 합(zip bomb 방어)
+MAX_XLSX_SHARED_STRINGS = 1_000_000  # sharedStrings 항목 수(1만건×열 몇 개면 수만 개)
+# 행(<row>)·공유 문자열(<si>) 하나 안의 하위 요소 수. 대상 요소의 자식은 그 요소가 닫힐
+# 때까지 메모리에 남으므로, 한 <row> 안에 <c/> 수백만 개를 넣으면 스트리밍이어도 쌓인다.
+# 정상 행은 열 256개 × (c, v 또는 is/t/서식 run 몇 개) 수준이다.
+MAX_XLSX_NODES_PER_ITEM = 50_000
+# XML 중첩 깊이. 열린 요소는 닫힐 때까지 스택에 남으므로 "<x>" 를 끝없이 여는 파일도 막는다.
+# 정상 XLSX 는 worksheet/sheetData/row/c/is/r/t 수준(10 미만)이다.
+MAX_XLSX_DEPTH = 64
+
+
+def _too_many_rows() -> ValidationError:
+    return ValidationError(
+        f"FAQ 행이 {MAX_FAQ_ROWS:,}건을 넘습니다. 파일을 나눠서 가져와 주세요."
+    )
+
+
+def faq_is_published(row: dict) -> bool:
+    """FAQ 행이 채널톡에서 **발행(published)** 상태인가. 값이 없거나 다르면 비공개로 본다(fail closed)."""
+    return str(row.get("publishState") or "").strip().lower() == "published"
+
+
+def faq_publish_state_missing(rows: Iterable[dict]) -> bool:
+    """쓸 수 있는 FAQ 행 전부에 publishState 값이 없다 = 파일에 그 열이 없다("질문·답변만" 다운로드 등).
+    이때는 모든 행이 비공개로 분류되므로 호출자가 사용자에게 **분명히** 알려야 한다."""
+    rows = list(rows)
+    return bool(rows) and not any(str(r.get("publishState") or "").strip() for r in rows)
+
+
 def parse_faq_jsonl(text: str) -> tuple[list[dict], list[str]]:
     rows: list[dict] = []
     problems: list[str] = []
+    seen = 0
     for n, line in enumerate(text.splitlines(), start=1):
         line = line.strip()
         if not line:
             continue
+        seen += 1
+        if seen > MAX_FAQ_ROWS:
+            raise _too_many_rows()
         try:
             obj = json.loads(line)
         except ValueError:
@@ -952,27 +1010,90 @@ def _col_index(ref: str, fallback: int) -> int:
     for ch in ref or "":
         if not ch.isalpha():
             break
+        # `ch.upper()` 로 비교하면 "ß"→"SS" 처럼 두 글자가 돼 검사를 지나친다. 원문 그대로 본다.
+        if not ("A" <= ch <= "Z" or "a" <= ch <= "z"):
+            raise ValidationError("XLSX 셀 참조가 올바르지 않습니다(영문 열 이름이 아님).")
         n = n * 26 + (ord(ch.upper()) - 64)
-    return n - 1 if n else fallback
+        if n > MAX_FAQ_COLUMNS:
+            raise _too_many_columns()
+    idx = n - 1 if n else fallback
+    # `r` 이 없는 셀은 등장 순서(fallback)로 열을 정하므로 그 경로도 같은 상한을 받는다.
+    if idx >= MAX_FAQ_COLUMNS:
+        raise _too_many_columns()
+    return idx
+
+
+def _too_many_columns() -> ValidationError:
+    return ValidationError(
+        f"XLSX 열이 {MAX_FAQ_COLUMNS}개를 넘습니다. 채널톡 FAQ 템플릿 양식 그대로인지 확인해 주세요."
+    )
+
+
+def _iter_parsed(z: zipfile.ZipFile, name: str, want) -> Iterable[ET.Element]:
+    """zip 항목을 **스트리밍**으로 파싱하며 `want(tag)` 인 요소를 닫힐 때마다 넘긴다.
+
+    `z.read()` + `ET.fromstring()` 은 쓰지 않는다. `read()` 는 압축을 한 번에 풀고 나서야
+    선언 크기로 자르므로 크기를 속인 항목 하나로 수 GiB 를 쓰게 되고(리뷰 실측 ~2GiB),
+    작은 요소 수천만 개짜리 XML 은 트리만으로 1GiB 가 된다. iterparse 는 고정 크기 청크로
+    읽어(`read(n)` 은 압축 해제량도 n 으로 묶인다) 넘긴 요소·무관한 요소를 바로 부모에서
+    떼어 내므로 트리가 쌓이지 않는다. 남는 것은 지금 열려 있는 대상 요소의 하위 요소뿐이고,
+    그 수는 `MAX_XLSX_NODES_PER_ITEM` 으로 묶는다.
+
+    소비하는 쪽은 `contextlib.closing` 으로 감싼다 — 중간에 예외로 빠져도 항목 파일을
+    바로 닫게.
+    """
+    with z.open(name) as f:
+        stack: list[ET.Element] = []
+        inside = 0
+        nodes = 0  # 지금 열린 대상 요소 안에서 시작된 하위 요소 수
+        for event, el in ET.iterparse(f, events=("start", "end")):
+            if event == "start":
+                stack.append(el)
+                if len(stack) > MAX_XLSX_DEPTH:
+                    raise ValidationError(
+                        f"XLSX XML 중첩이 {MAX_XLSX_DEPTH}단계를 넘습니다. 파일이 손상됐는지 확인하세요."
+                    )
+                if inside:
+                    nodes += 1
+                    if nodes > MAX_XLSX_NODES_PER_ITEM:
+                        raise ValidationError(
+                            f"XLSX 한 행(또는 문자열) 안의 요소가 {MAX_XLSX_NODES_PER_ITEM:,}개를 넘습니다. "
+                            "파일이 손상됐는지 확인하세요."
+                        )
+                if want(el.tag):
+                    if not inside:
+                        nodes = 0
+                    inside += 1
+                continue
+            stack.pop()
+            if want(el.tag):
+                inside -= 1
+                yield el
+            if inside == 0 and stack:
+                stack[-1].remove(el)
 
 
 def _shared_strings(z: zipfile.ZipFile) -> list[str]:
-    try:
-        xml = z.read("xl/sharedStrings.xml")
-    except KeyError:
+    if "xl/sharedStrings.xml" not in z.NameToInfo:
         return []
     out: list[str] = []
-    for si in ET.fromstring(xml):
-        # <si> 안에 <t> 하나이거나, 서식이 섞이면 <r><t> 여러 개다.
-        # <rPh>(후리가나)는 IME 왕복 뒤 엑셀이 끼워 넣는 발음 정보라 본문이 아니다.
-        parts = []
-        for child in si:
-            if _local(child.tag) == "rPh":
-                continue
-            parts.extend(t.text or "" for t in child.iter() if _local(t.tag) == "t")
-            if _local(child.tag) == "t" and child.text:
-                pass  # 위 iter 가 이미 담았다
-        out.append("".join(parts))
+    with contextlib.closing(
+        _iter_parsed(z, "xl/sharedStrings.xml", lambda tag: _local(tag) == "si")
+    ) as items:
+        for si in items:
+            if len(out) >= MAX_XLSX_SHARED_STRINGS:
+                raise ValidationError(
+                    f"XLSX 공유 문자열이 {MAX_XLSX_SHARED_STRINGS:,}개를 넘습니다. "
+                    "파일을 나누거나 JSONL 로 내려받아 주세요."
+                )
+            # <si> 안에 <t> 하나이거나, 서식이 섞이면 <r><t> 여러 개다.
+            # <rPh>(후리가나)는 IME 왕복 뒤 엑셀이 끼워 넣는 발음 정보라 본문이 아니다.
+            parts = []
+            for child in si:
+                if _local(child.tag) == "rPh":
+                    continue
+                parts.extend(t.text or "" for t in child.iter() if _local(t.tag) == "t")
+            out.append("".join(parts))
     return out
 
 
@@ -982,28 +1103,49 @@ def _sheet_paths_in_order(z: zipfile.ZipFile) -> list[str]:
     파일명 숫자순(sheet1, sheet2…)은 워크북 순서와 다를 수 있다. 데이터가 sheet2.xml 에
     있는 내보내기 파일에서 조용히 0건이 나오던 원인이다.
     """
+    # 워크북 관계·시트 선언은 모두 패키지 안 항목을 가리키므로 항목 수 상한을 넘을 수 없다.
+    # 넘으면 조작된 파일이다 — 스트리밍이어도 dict·list 가 끝없이 커지지 않게 막는다.
+    def _collect(name: str, want, pick) -> list:
+        got: list = []
+        with contextlib.closing(_iter_parsed(z, name, want)) as items:
+            for el in items:
+                if len(got) >= MAX_XLSX_MEMBERS:
+                    raise ValidationError(
+                        f"XLSX 워크북 선언이 {MAX_XLSX_MEMBERS}개를 넘습니다. 파일이 손상됐는지 확인하세요."
+                    )
+                got.append(pick(el))
+        return got
+
     try:
-        wb = ET.fromstring(z.read("xl/workbook.xml"))
-        rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        target = dict(_collect(
+            "xl/_rels/workbook.xml.rels",
+            lambda tag: _local(tag) == "Relationship",
+            lambda r: (r.get("Id"), r.get("Target") or ""),
+        ))
+        sheet_rids = _collect(
+            "xl/workbook.xml",
+            lambda tag: tag == f"{_SSML}sheet",
+            lambda el: el.get(f"{_RELNS}id") or "",
+        )
     except (KeyError, ET.ParseError):
-        wb = rels = None
+        sheet_rids = []
     ordered: list[str] = []
-    if wb is not None and rels is not None:
-        target = {
-            r.get("Id"): (r.get("Target") or "")
-            for r in rels
-            if _local(r.tag) == "Relationship"
-        }
-        for sheet in wb.iter(f"{_SSML}sheet"):
-            tgt = target.get(sheet.get(f"{_RELNS}id") or "")
+    if sheet_rids:
+        names = set(z.namelist())
+        for rid in sheet_rids:
+            tgt = target.get(rid)
             if not tgt:
                 continue
             path = tgt[1:] if tgt.startswith("/") else f"xl/{tgt.lstrip('./')}"
-            if path in z.namelist():
+            if path in names:
                 ordered.append(path)
     if ordered:
-        return ordered
-    names = [n for n in z.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+        # 두 <sheet> 가 같은 대상을 가리키면 같은 시트를 두 번 읽게 된다. 순서는 유지한다.
+        return list(dict.fromkeys(ordered))
+    # zip 은 같은 이름의 항목을 여러 번 담을 수 있다 — 한 번만 읽는다.
+    names = list(dict.fromkeys(
+        n for n in z.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+    ))
     if not names:
         raise ValidationError("XLSX 안에 워크시트가 없습니다. 파일이 손상됐는지 확인하세요.")
 
@@ -1015,30 +1157,65 @@ def _sheet_paths_in_order(z: zipfile.ZipFile) -> list[str]:
 
 
 def _read_sheet_rows(z: zipfile.ZipFile, path: str, strings: list[str]) -> list[dict[int, str]]:
-    root = ET.fromstring(z.read(path))
     rows: list[dict[int, str]] = []
-    for row in root.iter(f"{_SSML}row"):
-        cells: dict[int, str] = {}
-        pos = 0
-        for c in row:
-            if _local(c.tag) != "c":
+    with contextlib.closing(
+        _iter_parsed(z, path, lambda tag: tag == f"{_SSML}row")
+    ) as items:
+        for row in items:
+            cells: dict[int, str] = {}
+            pos = 0
+            for c in row:
+                if _local(c.tag) != "c":
+                    continue
+                ctype = c.get("t")
+                v = next((e for e in c if _local(e.tag) == "v"), None)
+                if ctype == "s":
+                    try:
+                        text = strings[int(v.text or "0")]
+                    except (ValueError, IndexError, AttributeError):
+                        text = ""
+                elif ctype == "inlineStr":
+                    text = "".join(t.text or "" for t in c.iter() if _local(t.tag) == "t")
+                else:
+                    text = (v.text or "") if v is not None else ""
+                idx = _col_index(c.get("r") or "", pos)
+                cells[idx] = text
+                pos = idx + 1
+            # 빈 행은 헤더 탐색·데이터 변환 모두 건너뛰므로 담지도, 세지도 않는다 — 서식만 남은
+            # 빈 <row> 때문에 정상 파일이 상한에 걸리지 않게. 헤더 1행을 더해 허용하므로
+            # 데이터 행 수 ≤ MAX_FAQ_ROWS 가 여기서 보장된다.
+            if not cells:
                 continue
-            ctype = c.get("t")
-            v = next((e for e in c if _local(e.tag) == "v"), None)
-            if ctype == "s":
-                try:
-                    text = strings[int(v.text or "0")]
-                except (ValueError, IndexError, AttributeError):
-                    text = ""
-            elif ctype == "inlineStr":
-                text = "".join(t.text or "" for t in c.iter() if _local(t.tag) == "t")
-            else:
-                text = (v.text or "") if v is not None else ""
-            idx = _col_index(c.get("r") or "", pos)
-            cells[idx] = text
-            pos = idx + 1
-        rows.append(cells)
+            if len(rows) >= MAX_FAQ_ROWS + 1:
+                raise _too_many_rows()
+            rows.append(cells)
     return rows
+
+
+_XLSX_READ_ERRORS: tuple[type[BaseException], ...] = (
+    zipfile.BadZipFile,  # CRC 불일치 등
+    zlib.error,  # 깨진 deflate 스트림
+    EOFError,  # 압축 스트림이 중간에 끝남
+    NotImplementedError,  # 지원하지 않는 압축 방식
+    RuntimeError,  # 암호화된 항목(비밀번호 필요)
+    OSError,  # bzip2 스트림 손상
+    ET.ParseError,  # 깨진 XML
+) + ((lzma.LZMAError,) if lzma is not None else ())
+
+
+@contextlib.contextmanager
+def _xlsx_read_errors():
+    """zip 항목을 읽는 호출만 감싼다. 헤더 탐색·행 변환은 밖에 둬서, 변환 버그가
+    "XLSX 손상" 안내로 가려지지 않게 한다. ValidationError 는 이 튜플에 없어 그대로 올라간다."""
+    try:
+        yield
+    except _XLSX_READ_ERRORS as exc:
+        # 선언 크기와 실제 내용이 어긋남(CRC 불일치), 깨진 deflate 스트림, 지원하지 않는
+        # 압축 방식·암호화, 깨진 XML — 읽다가 나는 손상은 전부 같은 안내로 바꾼다.
+        raise ValidationError(
+            "XLSX 내부가 손상됐습니다. 채널톡에서 내린 원본 파일인지 확인하거나, "
+            "JSONL 로 다시 내려받아 주세요."
+        ) from exc
 
 
 def parse_faq_xlsx(data: bytes) -> tuple[list[dict], list[str]]:
@@ -1052,18 +1229,33 @@ def parse_faq_xlsx(data: bytes) -> tuple[list[dict], list[str]]:
             "JSONL 로 다시 내려받아 주세요."
         ) from exc
     with z:
-        strings = _shared_strings(z)
+        # 항목을 하나라도 읽기 전에 중앙 디렉터리만 보고 거른다. `file_size` 는 파일이
+        # 선언한 값이다. 스트리밍 읽기(`_iter_parsed`)는 선언 크기를 넘겨 풀지 않고 CRC
+        # 불일치로 멈추므로, 이 합계가 실제로 풀리는 양의 상한이 된다.
+        infos = z.infolist()
+        if len(infos) > MAX_XLSX_MEMBERS:
+            raise ValidationError(
+                f"XLSX 안의 항목이 {MAX_XLSX_MEMBERS}개를 넘습니다. 채널톡에서 내린 원본 파일인지 확인해 주세요."
+            )
+        if sum(i.file_size for i in infos) > MAX_XLSX_BYTES:
+            raise ValidationError(
+                f"XLSX 압축을 풀면 {MAX_XLSX_BYTES // (1024 * 1024)}MiB 를 넘습니다. "
+                "파일을 나누거나 JSONL 로 내려받아 주세요."
+            )
+        with _xlsx_read_errors():
+            strings = _shared_strings(z)
+            paths = _sheet_paths_in_order(z)
         rows: list[dict] = []
         tried: list[str] = []
-        for path in _sheet_paths_in_order(z):
-            raw_rows = _read_sheet_rows(z, path, strings)
+        for path in paths:
+            with _xlsx_read_errors():
+                raw_rows = _read_sheet_rows(z, path, strings)
             # 헤더는 "필수 열이 실제로 있는 첫 행" 이다. 빈 셀만 있는 1행을 헤더로 삼으면
-            # 모든 데이터 행이 {} 가 되어 0건이 나온다(실측).
+            # 모든 데이터 행이 {} 가 되어 0건이 나온다(실측). 빈 행은 `_read_sheet_rows` 가
+            # 이미 걸러 낸다.
             header: list[str] = []
             start = 0
             for i, cells in enumerate(raw_rows):
-                if not cells:
-                    continue
                 cand = [cells.get(j, "") for j in range(max(cells) + 1)]
                 norm = {_norm_key(x) for x in cand if str(x).strip()}
                 if all(k in norm for k in FAQ_REQUIRED_KEYS):
@@ -1073,8 +1265,6 @@ def parse_faq_xlsx(data: bytes) -> tuple[list[dict], list[str]]:
             if not header:
                 continue
             for cells in raw_rows[start:]:
-                if not cells:
-                    continue
                 obj = {header[i]: cells.get(i, "") for i in range(len(header)) if str(header[i]).strip()}
                 if any(str(x).strip() for x in obj.values()):
                     rows.append(_normalize_faq_row(obj))
@@ -1095,7 +1285,12 @@ def parse_faq_export(path: str) -> tuple[list[dict], list[str]]:
     """
     if not path or not os.path.isfile(path):
         raise ValidationError(f"FAQ 파일을 찾을 수 없습니다: {path!r}")
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read(MAX_FAQ_BYTES + 1)
+    if len(data) > MAX_FAQ_BYTES:
+        raise ValidationError(
+            f"FAQ 파일이 {MAX_FAQ_BYTES // (1024 * 1024)}MiB 를 넘습니다. 파일을 나눠서 가져와 주세요."
+        )
     if not data.strip():
         raise ValidationError(f"FAQ 파일이 비어 있습니다: {path!r}")
     if data[:2] == b"PK":  # zip = xlsx

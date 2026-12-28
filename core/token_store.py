@@ -135,6 +135,23 @@ def _persist(token: str) -> None:
     os.environ["DCTY_USER_TOKEN"] = token
 
 
+def _callback_page() -> tuple[bytes, str]:
+    """로그인 완료 페이지(고정 문구) + 그 페이지의 인라인 스크립트용 CSP nonce.
+
+    스크립트는 주소를 ``/complete`` 로 바꿔 JWT 가 실린 쿼리를 주소창·뒤로가기 기록에서 지운다.
+    요청에서 온 값은 절대 넣지 않는다.
+    """
+    script_nonce = secrets.token_urlsafe(16)
+    page = (
+        "<!doctype html><meta charset=\"utf-8\"><title>로그인 완료</title>"
+        f"<script nonce=\"{script_nonce}\">"
+        'history.replaceState(null, "", "/complete");'
+        "</script>"
+        "<h2>로그인 완료 ✓</h2><p>이 창은 닫으셔도 됩니다.</p>"
+    )
+    return page.encode("utf-8"), script_nonce
+
+
 def browser_login(log: Callable[[str], None] | None = None) -> str:
     """loopback 브라우저 로그인으로 새 토큰을 받아 캐시에 저장하고 반환한다.
 
@@ -199,11 +216,22 @@ def browser_login(log: Callable[[str], None] | None = None) -> str:
                 self.send_error(400, "Expected one nonempty jwt")
                 return
             jwt = tokens[0]
+            body, script_nonce = _callback_page()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            # 이 페이지의 URL 쿼리에 JWT 가 실려 있다. 캐시·Referer 로 새지 않게 하고,
+            # 주소창/뒤로가기 기록에서 쿼리를 지운다(replaceState). 요청 값은 페이지에 반사하지 않는다.
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                f"default-src 'none'; script-src 'nonce-{script_nonce}'; frame-ancestors 'none'",
+            )
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             box["jwt"] = jwt
-            self.wfile.write("<h2>로그인 완료 ✓</h2><p>이 창은 닫으셔도 됩니다.</p>".encode("utf-8"))
+            self.wfile.write(body)
 
     timeout_s = int(os.getenv("DCTY_LOGIN_TIMEOUT", "120"))
     server = HTTPServer(("127.0.0.1", port), _CB)
@@ -212,7 +240,14 @@ def browser_login(log: Callable[[str], None] | None = None) -> str:
     timer = threading.Timer(0.6, lambda: webbrowser.open(url))
     deadline = time.monotonic() + timeout_s
     try:
-        emit(f"브라우저에서 도슨티 로그인 페이지가 열립니다:\n  {url}")
+        if log is not None:
+            # CLI(gui_login·setup_user): 사람이 보는 터미널이다. 브라우저가 안 열렸을 때 이 URL 이
+            # 유일한 대체 경로라 전체를 보여준다.
+            emit(f"브라우저에서 도슨티 로그인 페이지가 열립니다:\n  {url}")
+        else:
+            # MCP(stdio): logger → 호스트 로그 파일에 남는다. URL 에는 이 시도의 콜백 nonce 가
+            # 실려 있어 로그를 읽는 쪽이 콜백을 위조할 수 있다 — origin 만 남긴다.
+            emit(f"브라우저에서 도슨티 로그인 페이지가 열립니다: {_fe_base()}")
         emit("(이미 로그인돼 있으면 재입력 없이 바로 완료됩니다.)")
         timer.start()
         while "jwt" not in box:

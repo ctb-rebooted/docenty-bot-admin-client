@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json as jsonlib
 import os
+from enum import Enum
 from pathlib import Path
 from typing import Optional
 
@@ -13,7 +14,7 @@ import httpx
 import typer
 
 from core import operations, token_store
-from core.audit import file_sink
+from core.audit import file_sink, quiet_http_client_logs
 from core.context import build_context, operator_env_present
 from core.errors import AdminError
 from core.md_split import split_markdown
@@ -39,7 +40,8 @@ def _ctx(token: str | None, backend: str | None):
         # credentials so an expired login can still be refreshed automatically.
         user_token=token,
         backend=be,
-        audit_sink=file_sink(os.getenv("DCTY_AUDIT_LOG", "dcty_admin_audit.log")),
+        # 대상: DCTY_AUDIT_LOG → ~/.docenty-bot-admin/audit.log (소유자 전용 0600).
+        audit_sink=file_sink(),
     )
 
 
@@ -318,6 +320,11 @@ def k_patch(
     _emit(_run(operations.patch_knowledge_item(_ctx(token, backend), bot_uid, item_uid, content, title)), json)
 
 
+class SourceScope(str, Enum):
+    customer = "customer"
+    internal = "internal"
+
+
 @knowledge_app.command("ingest-md")
 def k_ingest_md(
     bot_uid: str,
@@ -326,6 +333,12 @@ def k_ingest_md(
     source_uid: Optional[str] = typer.Option(None, "--source-uid", help="기존 소스 uid(재인제스트 시 동일값 → 교체)"),
     start_part: Optional[int] = typer.Option(None, "--start-part", help="나눠 올리다 멈춘 경우 이어 올릴 조각 번호"),
     resume_token: Optional[str] = typer.Option(None, "--resume-token", help="멈췄을 때 안내된 resume_token"),
+    scope: Optional[SourceScope] = typer.Option(
+        None, "--scope",
+        help="공개 범위: customer(고객용, 고객 답변에 씀) | internal(직원용, 고객 답변에 안 씀). "
+             "생략 시 신규=customer, --source-uid 교체=기존 범위 유지. "
+             "operator(be) 모드는 --scope 업로드를 거절하므로 user-token(fe) 모드에서 쓴다",
+    ),
     apply: bool = typer.Option(False, "--apply"),
     token: Optional[str] = TokenOpt,
     backend: Optional[str] = BackendOpt,
@@ -355,6 +368,7 @@ def k_ingest_md(
                 else "신규 소스 생성(create)"
             ),
             "target_source_uid": source_uid or "(신규)",
+            "scope": scope.value if scope else ("기존 범위 유지" if source_uid else "customer"),
             "chars": len(markdown),
             "content_preview": content_preview,
             "note": "--apply 시 이 소스가 봇 지식에 반영되고 RAG 재색인됩니다(이후 답변이 바뀔 수 있음).",
@@ -365,11 +379,27 @@ def k_ingest_md(
             operations.ingest_markdown(
                 _ctx(token, backend), bot_uid,
                 source_title=title, markdown=markdown, source_uid=source_uid,
+                scope=scope.value if scope else None,
                 start_part=start_part, resume_token=resume_token,
             )
         ),
         json,
     )
+
+
+@knowledge_app.command("set-scope")
+def k_set_scope(
+    bot_uid: str,
+    source_uid: str,
+    scope: SourceScope = typer.Argument(..., help="customer(고객용) | internal(직원용)"),
+    apply: bool = typer.Option(False, "--apply"),
+    token: Optional[str] = TokenOpt,
+    backend: Optional[str] = BackendOpt,
+    json: bool = JsonOpt,
+):
+    """지식 문서 하나의 공개 범위를 바꾼다(Owner·Manager, user-token(fe) 모드 전용). --apply 없으면 dry-run."""
+    _gate(apply, {"bot_uid": bot_uid, "source_uid": source_uid, "scope": scope.value})
+    _emit(_run(operations.set_source_scope(_ctx(token, backend), bot_uid, source_uid, scope.value)), json)
 
 
 @knowledge_app.command("upload-media")
@@ -630,7 +660,9 @@ def serve(host: str = "127.0.0.1", port: int = 8787):
 
     if host == "0.0.0.0":
         typer.secho("WARNING: binding 0.0.0.0 exposes the API on all interfaces.", fg=typer.colors.YELLOW)
-    uvicorn.run(create_app(), host=host, port=port)
+    quiet_http_client_logs()
+    # 접근 로그는 요청 줄(경로·쿼리)을 찍는다 — 끈다.
+    uvicorn.run(create_app(), host=host, port=port, access_log=False)
 
 
 if __name__ == "__main__":

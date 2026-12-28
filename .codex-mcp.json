@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "docenty-bot-admin": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--frozen",
+        "--extra",
+        "mcp",
+        "python",
+        "server.py"
+      ],
+      "cwd": ".",
+      "startup_timeout_sec": 120
+    }
+  }
+}

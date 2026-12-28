@@ -5,12 +5,12 @@ at the FE proxy."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from adapters.http_security import assert_no_operator_env, status_for
 from core import operations
@@ -67,10 +67,16 @@ class PatchItemBody(BaseModel):
 
 
 class IngestMarkdownBody(BaseModel):
+    # 오타 필드(예: "scpoe")를 조용히 버리면 직원용 문서가 고객용으로 올라간다 — 모르는 필드는 422 로 거절한다
+    model_config = ConfigDict(extra="forbid")
+
     source_title: str
     markdown: str
     file_refs: Optional[list[dict]] = None
     source_uid: Optional[str] = None
+    upload_receipt: Optional[str] = None
+    # "customer"(고객용) | "internal"(직원용). 생략하면 새 문서는 고객용, source_uid 교체는 기존 범위 유지
+    scope: Optional[Literal["customer", "internal"]] = None
     start_part: Optional[int] = None
     resume_token: Optional[str] = None
 
@@ -169,6 +175,8 @@ def create_app() -> FastAPI:
             markdown=body.markdown,
             file_refs=body.file_refs,
             source_uid=body.source_uid,
+            upload_receipt=body.upload_receipt,
+            scope=body.scope,
             start_part=body.start_part,
             resume_token=body.resume_token,
         )

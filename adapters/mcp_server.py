@@ -24,11 +24,14 @@ from core.capabilities import (
     get_capabilities as capability_catalog,
     get_workflow_guide as workflow_guide,
 )
-from core.audit import file_sink
+from core.audit import file_sink, quiet_http_client_logs
 from core.confirmation import ConfirmationStore
 from core.context import build_context, operator_env_present
 
 logging.basicConfig(level=logging.INFO)
+# httpx/httpcore 는 INFO 에서 요청 URL 을 통째로 찍는다. 서명된 업로드 URL(쿼리에 자격 증명)이
+# MCP 호스트의 stderr 로그 파일에 남지 않도록 경고 이상만 낸다.
+quiet_http_client_logs()
 logger = logging.getLogger("docenty_bot_admin")
 _READ = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
@@ -52,11 +55,12 @@ mcp = FastMCP(
     instructions=(
         "세션을 시작하면(연결 직후) 먼저 `status_briefing` 을 1회 호출해 그 결과를 사용자에게 "
         "한국어로 간단히 요약·전달하라 — 접근 가능한 봇의 대화량·응답률, 건강 라벨(미해결율·피드백), "
-        "Top 미해결 주제, 개선 제안. 브리핑은 세션당 1회면 충분하며, 그 뒤엔 사용자의 요청을 처리한다."
+        "개선 제안(집계값만, 고객 질문 원문은 없음). 브리핑은 세션당 1회면 충분하며, 그 뒤엔 사용자의 "
+        "요청을 처리한다. 실제 미해결 질문은 사용자가 원할 때만 `unresolved_summary` 로 조회하라."
     ),
 )
-_AUDIT_PATH = os.getenv("DCTY_AUDIT_LOG", "dcty_mcp_audit.log")
-_SINK = file_sink(_AUDIT_PATH)
+# 대상: DCTY_AUDIT_LOG → ~/.docenty-bot-admin/audit.log (소유자 전용 0600).
+_SINK = file_sink()
 
 RiskyAction = Literal[
     "create_bot",
@@ -534,11 +538,12 @@ async def list_knowledge_sources(bot_uid: str) -> list[dict]:
 
 
 @mcp.tool(title="대화 내보내기", annotations=_READ)
-async def export_chats(bot_uid: str, limit: int = 50, with_transcript: bool = True) -> dict:
-    """대화 목록과 본문을 한 번에 내보낸다 — 수요 인사이트·파이프라인 입력용.
+async def export_chats(bot_uid: str, limit: int = 50, with_transcript: bool = False) -> dict:
+    """대화 목록(상태·주제·메시지수 등 recent_chats 행)을 내보낸다 — 수요 인사이트·파이프라인 입력용.
 
-    고객 대화 원문이 그대로 나오므로 건수가 감사에 남는다. limit 은 1~500.
-    반환: chats·count·failed_transcripts·truncated. truncated 면 뒤에 더 있다."""
+    기본은 목록만이다. 대화 본문(고객 원문)은 사용자가 명시적으로 원할 때만
+    with_transcript=True 로 요청한다. 건수가 감사에 남는다. limit 은 1~500.
+    반환: chats·count·failed_transcripts·truncated·transcript_cap. truncated 면 뒤에 더 있다."""
     return await operations.export_chats(_ctx(), bot_uid, limit, with_transcript)
 
 
@@ -809,8 +814,9 @@ async def unresolved_summary(
 @mcp.tool(title="현황 브리핑", annotations=_READ)
 async def status_briefing(bot_uid: str | None = None, since: str | None = None) -> dict:
     """세션 시작 현황 브리핑 — 접근 가능한 봇(또는 bot_uid 지정 봇)의 현황을 1회 요약:
-    대화량·응답률, 건강 라벨(미해결율·피드백), Top 미해결 주제, 개선 제안. bot_uid 생략 시
-    내 봇 전체(상한 있음). since=ISO8601로 기간 제한. **MCP 연결 직후 1회 자동 호출 권장.**"""
+    대화량·응답률, 건강 라벨(미해결율·피드백), 개선 제안(집계값만 — 고객 질문 원문은 담지 않는다.
+    필요하면 unresolved_summary 를 따로 호출). bot_uid 생략 시 내 봇 전체(상한 있음).
+    since=ISO8601로 기간 제한. **MCP 연결 직후 1회 자동 호출 권장.**"""
     return await operations.status_briefing(_ctx(), bot_uid=bot_uid, since=since)
 
 
@@ -1036,7 +1042,12 @@ async def channeltalk_preview(
 
     include_drafts: 편집 중 초안(draft)까지 가져온다. 기본은 끔 - 초안은 목록 API 로 안 나와서
     **아티클당 요청이 한 번 더** 들고(아티클 1,000건이면 2분쯤 추가), 아직 내보내지 않은 글이다.
-    적재 시 소스 제목에 `(초안)` 이 붙어 발행분과 구분된다.
+    적재 시 소스 제목에 `(초안)` 이 붙어 발행분과 구분되고, **직원용**으로만 들어간다.
+
+    공개 범위: import 의 기본은 **발행분(published)만 고객용**이다. 비공개(unpublished)·상태 미확인
+    아티클과 발행 상태가 아닌 FAQ 행은 기본으로 빠지고, include_private=True 일 때 **직원용**(고객 답변에
+    안 씀)으로만 들어간다. 결과의 articles.by_scope·faq.private_rows·scope_notice 로 몇 건인지 알 수 있으니
+    **사용자에게 먼저 알려라.**
 
     결과의 not_migratable(규칙·태스크·지식 폴더구조·업로드 원본파일 등)을 **반드시 사용자에게
     먼저 알려라.** 이관 후에 알리면 실망이 훨씬 비싸다."""
@@ -1062,8 +1073,15 @@ async def channeltalk_import(
     dry_run: bool = True,
     source_prefix: str = "[채널톡] ",
     limit: int | None = None,
+    include_private: bool = False,
 ) -> dict:
     """채널톡 아티클(+FAQ 파일)을 이 봇의 지식으로 적재.
+
+    공개 범위: 기본은 **발행분(published) 아티클·FAQ 행만 고객용**으로 올린다. 비공개·상태 미확인은
+    건너뛰고(결과의 private_skipped·skipped 에 수가 나온다), include_private=True 면 **직원용**(고객 답변에
+    안 씀)으로 제목에 `(직원용)` 을 붙여 올린다. 초안(include_drafts=True)은 늘 직원용이다. 서버가 직원용을
+    지원하지 않으면 아무것도 올리지 않고, 저장된 범위가 직원용이 아니면 거기서 멈춘다. 같은 제목의 기존
+    소스가 다른 범위면 덮어쓰지 않고 건너뛴다.
 
     ⚠️ **dry_run=True 가 기본이다.** 먼저 그대로 호출해 계획(planned/skipped/not_migratable)을
     받아 사용자에게 보여주고 **승인받은 뒤** dry_run=False 로 다시 호출하라. 이 MCP 에
@@ -1088,6 +1106,7 @@ async def channeltalk_import(
             "dry_run": dry_run,
             "source_prefix": source_prefix,
             "limit": limit,
+            "include_private": include_private,
         },
     )
     return await operations.channeltalk_import(
@@ -1101,6 +1120,7 @@ async def channeltalk_import(
         dry_run=dry_run,
         source_prefix=source_prefix,
         limit=limit,
+        include_private=include_private,
     )
 
 
