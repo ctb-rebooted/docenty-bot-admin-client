@@ -8,11 +8,17 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
-from core.principal import resolve_subject
-
 Backend = Literal["be", "fe"]
 
 _OPERATOR_ENVS = ["DCTY_BE_API_KEY", "DCTY_OPERATOR_EMAIL", "DCTY_PG_URL", "DCTY_MONGO_URI"]
+
+
+def resolve_subject(token: str | None) -> str:
+    """운영자(BE) 경로에서만 쓰는 신원 확인. 늦게 불러와서 FE 토큰만 쓰는 배포본(디렉터리 플러그인)에는
+    core/principal.py(운영자용 Google 토큰 검증)를 싣지 않아도 되게 한다."""
+    from core.principal import resolve_subject as _resolve
+
+    return _resolve(token)
 
 
 def operator_env_present() -> bool:

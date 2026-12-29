@@ -1,0 +1,22 @@
+{
+  "name": "docenty-bot-admin",
+  "version": "0.4.18",
+  "description": "Docenty 챗봇 관리 — 봇·스킬·지식을 코드로 관리하는 관리자 MCP 서버",
+  "author": {
+    "name": "Docenty"
+  },
+  "homepage": "https://www.docenty.ai",
+  "license": "LicenseRef-Docenty-Proprietary",
+  "keywords": [
+    "docenty",
+    "chatbot",
+    "admin",
+    "mcp"
+  ],
+  "mcpServers": "./.mcp.json",
+  "displayName": "Docenty Bot Admin",
+  "icon": "./.claude-plugin/icon.png",
+  "repository": "https://github.com/ctb-rebooted/docenty-bot-admin-client",
+  "documentationUrl": "https://github.com/ctb-rebooted/docenty-bot-admin-client/tree/main/plugin#readme",
+  "privacyPolicyUrl": "https://www.docenty.ai/privacy-policy"
+}

@@ -85,9 +85,9 @@ Output Markdown (excerpt):
 For each figure/photo that the user wants surfaced in chatbot answers (not just described as text), upload the original image file.
 
 1. Obtain the actual image bytes through the host's available file capabilities. If the host cannot provide bytes, explain that limitation; do not invent base64 or read unrelated local paths.
-2. After the host has confirmed that the user's instruction covers this upload, call `prepare_mutation(action="upload_media_content", arguments={...})` with the exact upload arguments (excluding `confirmation_token`). Pass its single-use token to `upload_media_content(bot_uid, file_name="diagram.png", content_type="image/png", content_base64=..., confirmation_token=...)`. The tool accepts PNG/JPEG/WebP/GIF up to 5 MiB and performs the signed PUT using the backend's required `application/octet-stream` transport type.
+2. After the host has confirmed that the user's instruction covers this upload, call `prepare_mutation(action="upload_media_content", arguments={...})` with the exact upload arguments (excluding `confirmation_token`). Give its single-use token to `upload_media_content(bot_uid, file_name="diagram.png", content_type="image/png", content_base64=..., confirmation_token=...)`. The tool accepts PNG/JPEG/WebP/GIF up to 5 MiB and performs the signed PUT using the backend's required `application/octet-stream` transport type.
 3. Retain the returned `file_ref` and `upload_receipt` together. The receipt is valid for 15 minutes and only for the issuing bot and filenames. Treat it as an opaque upload capability; do not print it in the user-facing explanation.
-4. Reference the filename in Markdown: `![배선 다이어그램](diagram.png)`. Pass the reference and receipt to ingestion. Upload alone does not mean the image was attached to a knowledge item or will appear in an answer.
+4. Reference the filename in Markdown: `![배선 다이어그램](diagram.png)`. Hand the reference and receipt to ingestion. Upload alone does not mean the image was attached to a knowledge item or will appear in an answer.
 
 The current helper uploads one image per call. A receipt binds that call's filenames; do not combine references from separate receipts into one ingestion request. Use separate source ingestions when needed until batch upload is supported.
 
@@ -120,7 +120,7 @@ ingest_markdown(
     source_title="XR-200 설치 매뉴얼",
     markdown="# 제품 설치 매뉴얼 ...",      # full Markdown string
     file_refs=[{"fileName": "diagram.png", "fileType": "image/png"}],
-    source_uid=None,                        # omit for new; pass existing uid to replace
+    source_uid=None,                        # omit for new; give the existing uid to replace
     upload_receipt=receipt,                  # exact receipt from this upload; omit without files
     confirmation_token=confirmation_token,  # one-use token bound to every argument above
 )
@@ -130,7 +130,7 @@ Obtain `confirmation_token` immediately before this call with
 `prepare_mutation(action="ingest_markdown", arguments={...})`. The `arguments` object must match every
 ingestion argument above except `confirmation_token`; changed content or targets require a new preparation.
 
-To replace an existing source, first find it with `list_knowledge_sources` and pass its exact
+To replace an existing source, first find it with `list_knowledge_sources` and use its exact
 `source_uid`. Reusing only `source_title` creates a new source; a matching title is not a replacement key.
 Replacement preserves previous versions for `list_knowledge_versions` / `rollback_knowledge_version`.
 
@@ -179,7 +179,7 @@ Check retrieved `sources` and the separately ordered `citation_sources` before r
 
 ## Tenant and security rules
 
-- Only ingest into bots that appear in `list_my_bots` for the user. **Never pass `ws_uid` or `acnt_uid` manually** — the server derives these from the `bot_uid` (IDOR-safe).
+- Only ingest into bots that appear in `list_my_bots` for the user. **Never supply `ws_uid` or `acnt_uid` manually** — the server derives these from the `bot_uid` (IDOR-safe).
 - Do not ingest confidential or credential content (private keys, passwords, personal data beyond what the user intends for the chatbot).
 - If the user asks to ingest into a bot they do not own or manage, explain that they need Owner or Manager role and stop.
 - `source_uid` replacement is destructive for that source's existing chunks. Confirm with the user before replacing an existing source.

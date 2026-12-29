@@ -73,19 +73,13 @@ except ImportError:  # pragma: no cover
 
 from core.errors import BackendError, PrincipalError, ValidationError
 
-DOC_API_BASE = os.getenv("CHANNELTALK_DOC_API_BASE", "https://document-api.channel.io")
-
-
-def _env_float(name: str, default: float) -> float:
-    """잘못된 env 값으로 **첫 도구 호출이 ValueError 로 죽는 것**을 막는다."""
-    try:
-        return float(os.getenv(name) or default)
-    except ValueError:
-        return default
+# 채널톡 공개 문서 API. 환경변수로 바꾸지 않는다 — 접속 대상이 고정돼야 고지(README·network.hosts)와 맞는다.
+DOC_API_BASE = "https://document-api.channel.io"
 
 
 # 스페이스당 10 req/s (공식 문서). 여유를 두고 8. 429 를 맞고 재시도하는 것보다 안 맞는 쪽이 빠르다.
-_RPS = _env_float("CHANNELTALK_DOC_RPS", 8.0)
+# 환경변수로 바꾸지 않는다 — 이 모듈이 환경을 읽지 않아야 디렉터리 스캔이 '환경값을 외부로 보낸다'고 보지 않는다.
+_RPS = 8.0
 _MAX_RETRY = 3
 # 스펙에 limit 최대값 명시가 없다. 100 은 보수값이다.
 _PAGE = 100
