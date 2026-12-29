@@ -94,17 +94,37 @@ codex plugin add docenty-bot-admin@docenty
 
 ## 데이터 처리 및 전송 (보안 고지)
 
-로컬에서 실행되며, 사용자의 docenty.ai 토큰으로 docenty.ai 서비스에만 요청을 보냅니다
-(봇·스킬·지식 조회/수정). 예외로, 채널톡 가져오기 도구를 쓰면 입력한 채널톡 키로 채널톡(channel.io) API 를 호출합니다. 그 밖의 제3자 서버로는 데이터를 보내지 않습니다.
+로컬에서 실행되며, 사용자의 docenty.ai 토큰으로 docenty.ai 서비스에 요청을 보냅니다(봇·스킬·지식 조회/수정).
+제3자 서버에 접속하는 경우는 아래 두 도구를 쓸 때뿐입니다.
 
 - 전송 대상: DCTY_FE_BASE (기본 https://www.docenty.ai)
+- 채널톡 가져오기 도구를 쓸 때만: https://document-api.channel.io (입력한 채널톡 키로 문서 조회, 읽기만)
+- 이미지 업로드 도구(upload_media_content)를 쓸 때만: docenty.ai 가 발급한 서명 URL 로
+  Google Cloud Storage(storage.googleapis.com)에 이미지를 올립니다.
 - 토큰 저장: ~/.docenty-bot-admin/token (로컬 파일)
-- 감사 로그: ~/.docenty-bot-admin/audit.log (로컬, 소유자 전용, 프롬프트 원문 대신 길이만)
+- 감사 로그: ~/.docenty-bot-admin/audit.log (로컬, 소유자 전용. 봇·문서 ID·문서 제목·바뀐 필드를 남기고,
+  프롬프트 같은 자유 텍스트는 원문 대신 길이만)
+
+이 플러그인이 실행·접속하는 것 전체:
+- 실행: `uv run --frozen` 으로 이 폴더의 `server.py`(Python MCP 서버)를 로컬에서 띄웁니다. 처음 실행할 때 uv 가
+  `uv.lock` 에 고정된 버전의 Python 패키지를 PyPI 에서 내려받고, Python 3.13+ 이 없으면 Python 도 내려받습니다.
+- 로그인: 토큰이 없거나 만료가 가까우면 기본 브라우저로 www.docenty.ai 로그인 화면을 엽니다(Google 로그인을 고르면
+  브라우저가 Google 로 이동). 결과는 이 PC 의 `127.0.0.1:8766`(DCTY_LOGIN_PORT)에서만 받고, 받거나 시간이
+  지나면(기본 5분) 바로 닫습니다. 이 주소는 다른 PC 에서 접속할 수 없습니다.
+- 플러그인(⒝·⒞)으로 쓸 때는 Claude·Codex 설정을 바꾸지 않습니다. ⒜ 설치 스크립트(setup_user.py)는 `--no-config` 를
+  주지 않으면 Claude Desktop 설정 파일에 이 서버 항목을 병합하고(백업 `.docenty.bak`), Codex 가 있으면
+  `codex mcp add` 로 등록합니다.
+- 그 밖에 숨은 다운로드·원격 코드 실행은 없습니다. 소스는 이 레포에 그대로(압축·난독화 없이) 있습니다.
+- 개인정보: 계정 이메일·봇 설정·지식 문서 등 워크스페이스 데이터는 사용자가 요청한 도구를 실행할 때만 docenty.ai 에서
+  읽어 와 Claude 에 보여 줍니다. 위 토큰 파일과 감사 로그 말고는 이 PC 에 남기지 않습니다.
+  처리 방침은 https://www.docenty.ai/privacy-policy
 
 ## Claude 디렉터리(마켓스토어) 상태
 
 지금은 **사내 배포**로 씁니다 — 위 ★ .mcpb, ⒜ zip 더블클릭, 또는 ⒝·⒞ 플러그인 레포(`ctb-rebooted/docenty-bot-admin-client`).
-Claude **공식 디렉터리** 공개 등록은 준비 중입니다(공개 후 검색·원클릭 설치 예정).
+Claude **공식 디렉터리** 에는 플러그인으로 등록을 신청할 예정입니다(등록 후 검색·원클릭 설치).
+디렉터리 플러그인은 Claude Code 와 Claude Desktop 의 Code 탭·Cowork 에서 동작합니다. 일반 채팅창에서는 로컬 서버가
+뜨지 않으므로 Claude Desktop 채팅에서 쓰려면 위 ★ .mcpb 를 쓰세요.
 
 ---
 
