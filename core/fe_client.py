@@ -50,6 +50,13 @@ def _seg(value) -> str:
     return value
 
 # 403 만으로는 Claude 가 왜 막혔는지 모른다. 흔한 두 원인과 대안을 붙인다(고정 문구 — 응답 본문은 싣지 않는다)
+# A/S 자료실 403 의 FE 사유(예: "A/S 플랫폼이 꺼져 있습니다")는 이유만 말한다 — 다음에 할 일을 붙인다.
+_LIBRARY_FORBIDDEN_HINT = (
+    " — A/S 자료실은 A/S 플랫폼이 켜진 워크스페이스에서만 쓸 수 있습니다. whoami 의 워크스페이스 중 A/S 를 쓰는 곳의"
+    " workspace_uid 인지 확인하세요."
+)
+_LIBRARY_WRITE_FORBIDDEN_HINT = " 등록·교체·범위 변경·중지·삭제는 A/S 관리자·고객 상담 관리자만 할 수 있습니다."
+
 _FORBIDDEN_HINT = (
     " 권한이 없습니다: 이 워크스페이스의 Owner/Manager 가 아니거나(쓰기), A/S 콘솔 전용 고객사 계정입니다"
     "(그 계정은 조회 · 답변 확인만 되고, 자료는 as_library_* 도구로 A/S 자료실에서 관리합니다)."
@@ -346,7 +353,8 @@ class FeClient:
             if code and status in (403, 429, 503):
                 raise BackendError(f"{reason} (요청이 처리되지 않아 문서는 만들어지거나 바뀌지 않았습니다.)") from None
             if status == 403:
-                raise AuthzError(f"A/S 자료실 권한이 없습니다: {reason}") from None
+                hint = _LIBRARY_FORBIDDEN_HINT + ("" if method == "GET" else _LIBRARY_WRITE_FORBIDDEN_HINT)
+                raise AuthzError(f"A/S 자료실 권한이 없습니다: {reason}{hint}") from None
             if status == 404:
                 if not has_reason:
                     # 자료실 라우트의 404 는 항상 {error} 를 준다. 없으면 서버에 라우트가 아직 없는 것이다

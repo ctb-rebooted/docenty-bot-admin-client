@@ -233,7 +233,8 @@ def browser_login(log: Callable[[str], None] | None = None) -> str:
             box["jwt"] = jwt
             self.wfile.write(body)
 
-    timeout_s = int(os.getenv("DCTY_LOGIN_TIMEOUT", "120"))
+    # 미로그인 브라우저는 로그인 화면을 거쳐 돌아온다(아이디·비밀번호 입력 시간) → 기본 5분.
+    timeout_s = int(os.getenv("DCTY_LOGIN_TIMEOUT", "300"))
     server = HTTPServer(("127.0.0.1", port), _CB)
     redirect = f"http://127.0.0.1:{server.server_port}{callback_path}"
     url = f"{_fe_base()}/api/v2/desktop-token?{urlencode({'redirect': redirect})}"

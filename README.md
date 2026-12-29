@@ -16,6 +16,12 @@ Python 과 의존성은 Claude Desktop 이 알아서 준비합니다. 설치 후
 "내 도슨티 계정 확인해줘" 라고 하면 브라우저 로그인 창이 열리고, 승인하면 끝입니다.
 새 버전이 나오면 새 .mcpb 를 같은 방법으로 설치하세요.
 
+- 더블클릭해도 설치 창이 안 뜨면(특히 Windows): Claude Desktop 에 **로그인**한 뒤 설정의
+  **확장(Extensions)** 화면에서 .mcpb 파일을 골라 설치하세요.
+- 로그인 창에서 도슨티 로그인 화면이 나오면 로그인하세요. 로그인 후 자동으로 돌아와 완료됩니다.
+- 문제가 생기면 로그 파일(`mcp` 로 시작하는 .log)을 보내 주세요 — macOS `~/Library/Logs/Claude/`,
+  Windows `%LOCALAPPDATA%\Claude\logs\`(스토어 설치) 또는 `%APPDATA%\Claude\logs\`.
+
 ### ⒜ 더블클릭 설치 스크립트 (zip, Python 3.13+ 필요)
 
 받은 zip 의 압축을 풀고, **본인 OS 의 런처를 더블클릭**하세요:

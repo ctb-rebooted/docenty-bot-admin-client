@@ -1,6 +1,6 @@
 [project]
 name = "docenty-bot-admin-client"
-version = "0.4.15"
+version = "0.4.16"
 description = "Docenty bot admin client — user-token CLI, HTTP API, MCP adapter, and Python SDK"
 requires-python = ">=3.13"
 dependencies = [
@@ -34,7 +34,7 @@ installer = ["setuptools>=77"]
 # exclude-newer: 빌드 시각 - 쿨다운 일수(기본 7일, DCTY_LOCK_COOLDOWN_DAYS 로 변경 가능 — 공급망 쿨다운). 상대값("1 week")이 아니라 빌드 때 계산한
 # 절대 시각을 적는다 — lock 에 기록되는 값과 같아서 `uv sync --locked`/`uv lock --check` 가 재해결하지 않는다.
 [tool.uv]
-exclude-newer = "2026-12-22T04:29:02Z"
+exclude-newer = "2026-12-22T06:49:47Z"
 constraint-dependencies = ["cryptography==48.0.1; sys_platform == 'darwin' and platform_machine == 'x86_64'", "cryptography>=49; sys_platform != 'darwin' or platform_machine != 'x86_64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'", "sys_platform == 'darwin' and platform_machine == 'x86_64'", "sys_platform == 'win32' and platform_machine == 'AMD64'", "sys_platform == 'linux' and platform_machine == 'x86_64'", "sys_platform == 'linux' and platform_machine == 'aarch64'"]
 
