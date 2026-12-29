@@ -12,6 +12,7 @@ DOMAINS = {
     "identity": ("계정·워크스페이스", ["whoami", "list_my_bots"], ["멤버·초대·역할 관리"]),
     "bots": ("봇 생성·설정", ["create_bot", "get_bot_settings", "update_bot_settings", "get_bot_profile", "update_bot_profile"], ["모델·삭제 관리"]),
     "knowledge": ("지식·소스", ["list_workspace_sources", "list_ingest_tasks", "list_knowledge_sources", "search_knowledge", "get_knowledge_item", "ingest_markdown", "patch_knowledge_item", "list_knowledge_versions", "rollback_knowledge_version", "set_source_scope", "upload_media_content"], ["일반 파일 업로드 완료", "전체 소스·폴더·작업 관리"]),
+    "after_sales_library": ("A/S 자료실", ["as_library_options", "as_library_list", "as_library_get", "as_library_create", "as_library_update", "as_library_replace_text", "as_library_set_retired", "as_library_delete"], ["파일(PDF·이미지) 업로드", "기사용 사진 첨부", "용어집 · 지식 공백 관리"]),
     "skills": ("스킬·워크플로우", ["list_skills", "get_skill", "create_skill", "update_skill", "update_skill_instructions", "set_skill_workflow", "toggle_skill"], ["스킬 삭제·생성 지원 도구"]),
     "quick_buttons": ("퀵버튼", ["list_quick_buttons", "create_quick_button", "update_quick_button", "toggle_quick_button", "delete_quick_button"], []),
     "preview": ("답변 시험", ["test_answer", "list_preview_sessions", "create_preview_session", "get_preview_session", "delete_preview_session", "list_preview_messages", "send_preview_message"], ["시험 파일·전체 inspector 제어"]),
@@ -51,6 +52,17 @@ WORKFLOWS = {
             {"tools": ["prepare_mutation", "patch_knowledge_item", "test_answer"], "instruction": "승인된 인자로 틀린 청크만 수정하고 새 capability로 같은 질문을 재시험한다."},
         ],
         "recovery": "오류 후 저장이 일부 완료됐을 수 있다. 소스·버전을 다시 읽고 상태를 확인한다. 신규 인제스트를 무조건 재시도해 중복 생성하지 않는다.",
+    },
+    "as_library": {
+        "title": "A/S 고객사 자료 관리(A/S 자료실)",
+        "steps": [
+            {"tools": ["whoami", "as_library_options", "as_library_list"], "instruction": "A/S 를 쓰는 워크스페이스면 자료는 봇 지식이 아니라 A/S 자료실에 쓴다. 워크스페이스 ID · 제품 · 문제 종류를 확인하고 같은 주제 문서가 이미 있는지 찾는다."},
+            {"tools": ["as_library_get", "prepare_mutation", "as_library_replace_text"], "instruction": "있는 문서를 고칠 때는 지금 글을 읽고 바뀐 부분을 사용자에게 보여 준 뒤 전체 글로 교체한다."},
+            {"tools": ["prepare_mutation", "as_library_create"], "instruction": "새 문서는 범위를 정확히 고른다: 고객이 볼 답이면 customer(kind 는 faq · manual), 기사 · 직원용이면 internal, 본사 관리자만이면 hq. 수리 가이드 · 본사 규칙은 고객 챗봇에 쓰이지 않는다."},
+            {"tools": ["as_library_list", "prepare_mutation", "test_answer"], "instruction": "학습 상태(latest.text_status)가 ready 가 되면 A/S 챗봇 봇에서 실제 질문으로 답과 근거를 확인한다."},
+            {"tools": ["prepare_mutation", "as_library_set_retired"], "instruction": "틀린 문서는 먼저 사용 중지로 뺀다. 삭제(as_library_delete)는 되돌릴 수 없어 잘못 올린 문서만, 사용자 승인 뒤에 한다."},
+        ],
+        "recovery": "오류 뒤에는 as_library_list 로 문서가 생겼는지 먼저 확인한다. 올리기를 무조건 다시 하면 같은 문서가 둘 생긴다.",
     },
     "restore": {
         "title": "지식 버전 확인·복구",

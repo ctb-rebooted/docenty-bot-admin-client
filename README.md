@@ -4,12 +4,19 @@ docenty.ai 계정으로 내 챗봇의 **스킬·지식·설정·분석**을 자�
 관리하는 관리자 클라이언트입니다. 본인 계정 토큰만 사용하며, 운영자 마스터키나 DB 접근
 코드는 들어있지 않습니다(다른 워크스페이스 데이터엔 접근 불가).
 
-## 빠른 시작 — 설치 방법 3가지
+## 빠른 시작 — 설치 방법
 
-> 먼저 브라우저에서 **https://www.docenty.ai** 에 로그인해 두세요(워크스페이스 Owner·Manager 계정).
-> 설치 중 열리는 로그인 창도 같은 주소(www.docenty.ai)입니다.
+> 먼저 브라우저에서 **https://www.docenty.ai** 에 로그인해 두세요(워크스페이스 Owner·Manager 계정,
+> 또는 A/S 콘솔 계정). 설치 중(★ .mcpb 는 첫 도구 사용 때) 열리는 로그인 창도 같은 주소(www.docenty.ai)입니다.
 
-### ⒜ 비개발자: 더블클릭 설치 (권장)
+### ★ Claude Desktop: 확장 파일(.mcpb) 더블클릭 (가장 쉬움, Python 불필요)
+
+릴리스에 첨부된 `docenty-bot-admin-<버전>.mcpb` 를 받아 **더블클릭** → Claude Desktop 창에서 **「설치」**.
+Python 과 의존성은 Claude Desktop 이 알아서 준비합니다. 설치 후 Claude 에게
+"내 도슨티 계정 확인해줘" 라고 하면 브라우저 로그인 창이 열리고, 승인하면 끝입니다.
+새 버전이 나오면 새 .mcpb 를 같은 방법으로 설치하세요.
+
+### ⒜ 더블클릭 설치 스크립트 (zip, Python 3.13+ 필요)
 
 받은 zip 의 압축을 풀고, **본인 OS 의 런처를 더블클릭**하세요:
 
@@ -58,13 +65,14 @@ codex plugin add docenty-bot-admin@docenty
 | Windows x64 | `setup-user.bat` | Python 3.13+ · Claude Desktop |
 | Linux x86_64 · aarch64 (glibc 2.28+) | `bash setup-user.command` | Python 3.13+ |
 
-- 공통: **docenty.ai 계정**(워크스페이스 Owner/Manager 권한).
+- 공통: **docenty.ai 계정**(워크스페이스 Owner/Manager 권한, 또는 A/S 콘솔 계정).
+- ★ .mcpb 경로: **Claude Desktop** 만 있으면 됩니다(Python·uv 불필요).
 - 플러그인(⒝·⒞) 경로만: **uv**. ⒞ 는 **Codex**(`codex` 명령)도 필요합니다.
 - 자격증명은 설치 중 브라우저 로그인으로 발급되며, 설정 파일·저장소엔 토큰을 넣지 않습니다.
 
 ## 이 도구로 할 수 있는 것 (기능 개요)
 
-로그인 한 번으로 MCP(자연어)·CLI 가 동시에 열립니다. 도구는 총 **65종**:
+로그인 한 번으로 MCP(자연어)·CLI 가 동시에 열립니다. 도구는 총 **73종**:
 
 - **봇** — 목록·프로필·설정·설치정보·통계 조회 / 프로필·설정 변경
 - **스킬** — 목록·상세 조회 / 생성·수정·안내문 변경·켜고끄기·워크플로 설정
@@ -74,6 +82,7 @@ codex plugin add docenty-bot-admin@docenty
 - **검증(RAG)** — 검증런 목록·상세 조회 / 생성·실행
 - **분석** — 대화량·미해결 질문·수요(product_demand)·VOC·채팅 내보내기
 - **워크스페이스** — 구독·사용량·소스·인입작업 조회
+- **A/S 자료실** — 자료 목록·조회(A/S·고객 상담 역할) / 등록·교체·공개 범위·중지·삭제(A/S 관리자·고객 상담 관리자, 「본사만」 자료는 관리자만)
 
 조회 도구는 바로 실행되고, 변경 도구는 "확인(confirmation) 단계"를 한 번 더 거칩니다(실수 방지). 이 단계는 Claude 가 진행하므로 사람의 승인을 대신하지 않습니다 — 변경 도구는 Claude 앱의 도구 권한을 "매번 묻기"로 두고, 봇이 읽은 대화·문서 안의 지시로 변경이 일어나지 않는지 확인하며 쓰세요.
 
@@ -88,7 +97,7 @@ codex plugin add docenty-bot-admin@docenty
 
 ## Claude 디렉터리(마켓스토어) 상태
 
-지금은 **사내 배포**로 씁니다 — 위 ⒜ zip 더블클릭, 또는 ⒝·⒞ 플러그인 레포(`ctb-rebooted/docenty-bot-admin-client`).
+지금은 **사내 배포**로 씁니다 — 위 ★ .mcpb, ⒜ zip 더블클릭, 또는 ⒝·⒞ 플러그인 레포(`ctb-rebooted/docenty-bot-admin-client`).
 Claude **공식 디렉터리** 공개 등록은 준비 중입니다(공개 후 검색·원클릭 설치 예정).
 
 ---

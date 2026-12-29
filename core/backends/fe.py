@@ -243,6 +243,10 @@ class FeBackend:
     async def upload_media(self, bot_uid: str, body: dict) -> dict:
         return await self._c.upload_media(bot_uid, body)
 
+    # ── A/S 자료실 — 인가(A/S 역할·범위)는 FE 라우트가 사용자 토큰으로 강제 ──
+    async def as_library(self, op: str, *args):
+        return await getattr(self._c, f"as_library_{op}")(*args)
+
     # ── verify ──
     async def test_answer(self, bot_uid: str, question: str, ws_uid: str, acnt_uid: str) -> dict:
         return await self._c.test_answer(bot_uid, question)

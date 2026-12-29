@@ -49,6 +49,13 @@ def _seg(value) -> str:
         raise ValidationError("식별자 형식이 올바르지 않습니다(영문·숫자로 시작, 영문·숫자·._:- 만, 128자 이하).")
     return value
 
+# 403 만으로는 Claude 가 왜 막혔는지 모른다. 흔한 두 원인과 대안을 붙인다(고정 문구 — 응답 본문은 싣지 않는다)
+_FORBIDDEN_HINT = (
+    " 권한이 없습니다: 이 워크스페이스의 Owner/Manager 가 아니거나(쓰기), A/S 콘솔 전용 고객사 계정입니다"
+    "(그 계정은 조회 · 답변 확인만 되고, 자료는 as_library_* 도구로 A/S 자료실에서 관리합니다)."
+)
+
+
 def _safe_error_context(method: str) -> str:
     """Expose only a fixed method label; URLs, IDs and upstream text are private."""
     safe_method = method if method in {"GET", "POST", "PATCH", "PUT", "DELETE", "HEAD", "OPTIONS"} else "REQUEST"
@@ -137,7 +144,9 @@ class FeClient:
             raise type(exc)(f"{_safe_error_context(method)} transport request failed.", request=exc.request) from None
         if r.status_code >= 400:
             raise httpx.HTTPStatusError(
-                f"{_safe_error_context(method)} request failed (HTTP {r.status_code}).", request=r.request, response=r
+                f"{_safe_error_context(method)} request failed (HTTP {r.status_code}).{_FORBIDDEN_HINT if r.status_code == 403 else ''}",
+                request=r.request,
+                response=r,
             )
         if d is None:
             try:
@@ -312,6 +321,69 @@ class FeClient:
     async def toggle_skill(self, bot_uid: str, skill_uid: str) -> dict:
         d = await self._req("PATCH", f"/api/v2/skills/{_seg(bot_uid)}/{_seg(skill_uid)}/toggle")
         return d.get("data", d)
+
+    # ── A/S 자료실(데이터레이크 문서 대장) — /api/v2/after-sales/{ws}/library*. 콘솔 자료실과 같은 저장소 ──
+    async def _library(self, method: str, path: str, json_body: dict | None = None) -> dict:
+        """A/S 자료실 라우트 호출. FE 가 4xx 에 담아 준 사유(우리 FE 가 쓴 안내 문구)를 예외 문구로 옮긴다.
+
+        자료실 라우트의 거절 사유는 고칠 방법이 담긴 우리 문구다(예: "사용 중인 문서는 지울 수 없습니다").
+        'HTTP 409' 만 보이면 Claude 가 왜 실패했는지 모른다. 고객 문서 내용은 응답 사유에 들어가지 않는다.
+        """
+        try:
+            return await self._req(method, path, json_body=json_body)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            msg = code = None
+            try:
+                body = exc.response.json() if exc.response is not None else None
+                if isinstance(body, dict):
+                    msg, code = body.get("error"), body.get("code")
+            except ValueError:
+                msg = None
+            has_reason = isinstance(msg, str) and bool(msg)
+            reason = msg[:300] if has_reason else f"HTTP {status}"
+            # 비용 가드(구독 · 횟수 한도 · 일시 장애)는 문서를 만들기 전에 거절한다 — {error, code} 를 준다
+            if code and status in (403, 429, 503):
+                raise BackendError(f"{reason} (요청이 처리되지 않아 문서는 만들어지거나 바뀌지 않았습니다.)") from None
+            if status == 403:
+                raise AuthzError(f"A/S 자료실 권한이 없습니다: {reason}") from None
+            if status == 404:
+                if not has_reason:
+                    # 자료실 라우트의 404 는 항상 {error} 를 준다. 없으면 서버에 라우트가 아직 없는 것이다
+                    raise NotFoundError("이 서버는 아직 A/S 자료실 API 를 지원하지 않습니다(서버 업데이트 후 사용 가능).") from None
+                raise NotFoundError(f"A/S 자료실 문서를 찾을 수 없습니다: {reason}") from None
+            if status in (400, 409, 413, 422):
+                raise ValidationError(reason) from None
+            raise
+
+    async def as_library_options(self, workspace_uid: str) -> dict:
+        return await self._library("GET", f"/api/v2/after-sales/{_seg(workspace_uid)}/library-options")
+
+    async def as_library_list(self, workspace_uid: str, params: dict) -> dict:
+        qs = urlencode({k: v for k, v in params.items() if v not in (None, "")})
+        return await self._library("GET", f"/api/v2/after-sales/{_seg(workspace_uid)}/library" + (f"?{qs}" if qs else ""))
+
+    async def as_library_get(self, workspace_uid: str, document_id: str) -> dict:
+        return await self._library("GET", f"/api/v2/after-sales/{_seg(workspace_uid)}/library/{_seg(document_id)}")
+
+    async def as_library_create(self, workspace_uid: str, body: dict) -> dict:
+        return await self._library("POST", f"/api/v2/after-sales/{_seg(workspace_uid)}/library", body)
+
+    async def as_library_update(self, workspace_uid: str, document_id: str, fields: dict) -> dict:
+        return await self._library("PATCH", f"/api/v2/after-sales/{_seg(workspace_uid)}/library/{_seg(document_id)}", fields)
+
+    async def as_library_replace_text(self, workspace_uid: str, document_id: str, body: str) -> dict:
+        return await self._library(
+            "POST", f"/api/v2/after-sales/{_seg(workspace_uid)}/library/{_seg(document_id)}/versions", {"body": body}
+        )
+
+    async def as_library_set_retired(self, workspace_uid: str, document_id: str, retired: bool) -> dict:
+        return await self._library(
+            "POST", f"/api/v2/after-sales/{_seg(workspace_uid)}/library/{_seg(document_id)}/retire", {"retired": retired}
+        )
+
+    async def as_library_delete(self, workspace_uid: str, document_id: str) -> dict:
+        return await self._library("DELETE", f"/api/v2/after-sales/{_seg(workspace_uid)}/library/{_seg(document_id)}")
 
     async def test_answer(self, bot_uid: str, question: str) -> dict:
         d = await self._req("POST", f"/api/v2/bots/{_seg(bot_uid)}/answer", json_body={"question": question})

@@ -16,7 +16,7 @@ from typing import Literal, TypedDict
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from core import operations, token_store
+from core import as_library, operations, token_store
 from core import validation
 from core import management
 from core.media_upload import upload_media_content as upload_image_bytes
@@ -89,6 +89,11 @@ RiskyAction = Literal[
     "update_bot_settings",
     "channeltalk_import",
     "delete_knowledge_sources",
+    "as_library_create",
+    "as_library_update",
+    "as_library_replace_text",
+    "as_library_set_retired",
+    "as_library_delete",
 ]
 _RISKY_ACTIONS = set(RiskyAction.__args__)
 _CONFIRMATIONS = ConfirmationStore(_RISKY_ACTIONS)
@@ -663,6 +668,8 @@ async def ingest_markdown(
     resume_token: str | None = None,
 ) -> dict:
     """구조화 Markdown을 봇 지식에 등록하거나 source_uid의 새 버전으로 교체한다.
+    ⚠️ A/S 를 쓰는 워크스페이스(A/S 콘솔 고객사)의 자료는 여기가 아니라 as_library_create(A/S 자료실)로 올린다.
+    A/S 를 쓰는지 모르면 as_library_options 를 불러 본다(통하면 A/S 고객사).
     300KB(한글 약 10만 자)를 넘는 새 문서는 제목 경계로 자동으로 나눠 "제목 (1/N)"… 문서 N개로 차례로 올린다.
     원문은 나누지 말고 통째로 넘긴다. 큰 문서는 source_uid 교체가 안 된다(콘솔에서 옛 문서를 지우고 새로 올린다).
     나눠 올리면 첨부 이미지는 1번 조각 문서에만 붙는다.
@@ -717,6 +724,143 @@ async def set_source_scope(
         {"bot_uid": bot_uid, "source_uid": source_uid, "scope": scope},
     )
     return await operations.set_source_scope(ctx, bot_uid, source_uid, scope)
+
+
+# ── A/S 자료실(데이터레이크 문서 대장) ──
+# A/S 를 쓰는 고객사는 자료실이 원본이다(자료실 → A/S 챗봇 · 기사 포털). 그 워크스페이스의 자료는
+# ingest_markdown 이 아니라 아래 도구로 자료실에 쓴다. 설명: core/as_library.py
+
+
+@mcp.tool(title="A/S 자료실 선택지", annotations=_READ)
+async def as_library_options(workspace_uid: str) -> dict:
+    """A/S 자료실 문서에 달 수 있는 값: 종류(kind) · 범위(scope, 볼 수 있는 것만) · 제품(id·모델) · 문제 종류 · 내용 상한.
+    문서를 올리거나 고치기 전에 product_ids · problem_types 를 여기서 고른다(추측하지 않는다).
+    workspace_uid 는 whoami 에서 얻는다. A/S 역할(관리자 · 접수 담당 · 고객 상담)이 있어야 한다."""
+    return await as_library.options(_ctx(), workspace_uid)
+
+
+@mcp.tool(title="A/S 자료실 목록", annotations=_READ)
+async def as_library_list(
+    workspace_uid: str,
+    query: str | None = None,
+    scope: Literal["customer", "internal", "hq"] | None = None,
+    retired: bool = False,
+    page: int = 1,
+) -> dict:
+    """A/S 자료실 문서 목록(콘솔 문서 대장과 같다, 한 쪽 50건). query 는 이름 · 설명 찾기, retired=True 면 사용 중지 문서.
+    각 문서의 scope 는 실제로 쓰이는 범위(customer 고객 챗봇·기사 포털 / internal 직원만 / hq 본사 관리자만),
+    latest.text_status 는 학습 상태(ready 면 답에 쓰인다). 「본사만」 문서는 관리자에게만 보인다.
+    A/S 를 쓰는 워크스페이스(A/S 콘솔 고객사)의 자료는 봇 지식(ingest_markdown)이 아니라 A/S 자료실에 올린다 —
+    자료실에 올려야 콘솔에 보이고, 학습이 끝나면 범위에 맞는 A/S 챗봇 · 기사 포털에 자동으로 쓰인다."""
+    return await as_library.list_documents(_ctx(), workspace_uid, query=query, scope=scope, retired=retired, page=page)
+
+
+@mcp.tool(title="A/S 자료실 문서 읽기", annotations=_READ)
+async def as_library_get(workspace_uid: str, document_id: str) -> dict:
+    """A/S 자료실 문서 하나: 정보와 가장 새 내용의 글(text). 파일로 올린 문서는 학습해 둔 글을 이어 준다(학습 전이면 빈 글).
+    고치기 전에 반드시 읽고, 바꿀 부분만 고친 전체 글을 as_library_replace_text 로 보낸다.
+    ⚠️ text_source="file"(파일 문서) 이거나 truncated=True(앞부분만 옴)면 그 글은 원본 전체가 아니다 — 글로 교체하지 말고
+    사용자에게 콘솔에서 새 파일로 고치게 안내한다(replace_text 도 거절한다)."""
+    return await as_library.get_document(_ctx(), workspace_uid, document_id)
+
+
+@mcp.tool(title="A/S 자료실 문서 올리기", annotations=_ADD)
+async def as_library_create(
+    workspace_uid: str,
+    title: str,
+    scope: Literal["customer", "internal", "hq"],
+    body: str,
+    confirmation_token: str,
+    kind: Literal["manual", "guide", "rule", "faq", "policy", "notice", "glossary", "etc"] | None = None,
+    product_ids: list[str] | None = None,
+    problem_types: list[str] | None = None,
+    description: str | None = None,
+    owner_name: str | None = None,
+) -> dict:
+    """글(Markdown) 문서를 A/S 자료실에 올린다. 학습이 끝나면 범위에 맞는 곳에 쓰인다:
+    customer = 고객 A/S 챗봇 + 기사 포털, internal = 기사 포털 · 직원만, hq = 본사 관리자만.
+    kind(생략하면 manual): manual 사용 설명서 · guide 수리 가이드 · rule 본사 규칙 · faq 자주 묻는 질문 · policy 보증·접수 안내 · notice 공지 · glossary 용어집 · etc.
+    ⚠️ guide · rule 은 고객 챗봇에 쓰지 않아 customer 를 골라도 internal 로 저장된다 — 고객이 찾아야 할 문제 해결 글은 faq · manual 로.
+    product_ids · problem_types 는 as_library_options 에서 고른다(비우면 모든 제품 · 문제 종류). 내용은 200,000자까지.
+    이름 120자 · 설명 500자 · 담당 40자 · 문제 종류 20개(각 20자)까지만 저장되고, 워크스페이스에 없는 제품 id 는 버려진다.
+    A/S 관리자 · 고객 상담 관리자만. 같은 이름이 있어도 새 문서가 생긴다 — 기존 문서를 바꾸려면 as_library_replace_text."""
+    args = {
+        "workspace_uid": workspace_uid, "title": title, "scope": scope, "body": body, "kind": kind,
+        "product_ids": product_ids, "problem_types": problem_types, "description": description, "owner_name": owner_name,
+    }
+    # 생략한 선택 인자는 None 으로 받아 확인 인자와 같게 묶는다(prepare 에서 빼도 일치 — confirmation._argument_digest)
+    ctx = await _confirmed("as_library_create", confirmation_token, args)
+    return await as_library.create_document(
+        ctx, workspace_uid, title=title, scope=scope, body=body, kind=kind or "manual", product_ids=product_ids,
+        problem_types=problem_types, description=description or "", owner_name=owner_name or "",
+    )
+
+
+@mcp.tool(title="A/S 자료실 문서 정보 수정", annotations=_CHANGE)
+async def as_library_update(
+    workspace_uid: str,
+    document_id: str,
+    fields: dict,
+    confirmation_token: str,
+) -> dict:
+    """A/S 자료실 문서의 정보만 고친다. fields 에 바꿀 칸만 담는다(나머지는 그대로):
+    title · kind · scope("customer"|"internal"|"hq") · product_ids · problem_types · description · owner_name.
+    범위를 바꾸면 고객 챗봇에 쓰이는지가 바로 바뀐다. guide · rule 은 customer 로 저장되지 않는다(internal) — kind 나 scope 를
+    바꾸면 응답의 kind · scope 가 저장된 실제 값이다. 내용은 as_library_replace_text 로 바꾼다. A/S 관리자 · 고객 상담 관리자만."""
+    ctx = await _confirmed(
+        "as_library_update", confirmation_token,
+        {"workspace_uid": workspace_uid, "document_id": document_id, "fields": fields},
+    )
+    return await as_library.update_document(ctx, workspace_uid, document_id, fields)
+
+
+@mcp.tool(title="A/S 자료실 문서 내용 교체", annotations=_CHANGE)
+async def as_library_replace_text(
+    workspace_uid: str,
+    document_id: str,
+    body: str,
+    confirmation_token: str,
+) -> dict:
+    """A/S 자료실 문서의 내용을 새 판으로 교체한다(전체 글을 보낸다 — 일부만 보내면 나머지가 사라진다).
+    새 내용의 학습이 끝날 때까지는 이전 내용으로 답한다. 이전 판은 자료실에 남는다.
+    먼저 as_library_get 으로 지금 글을 읽는다. 파일 문서 · 앞부분만 읽힌 긴 문서는 거절한다(원본이 사라지므로).
+    200,000자까지. A/S 관리자 · 고객 상담 관리자만."""
+    ctx = await _confirmed(
+        "as_library_replace_text", confirmation_token,
+        {"workspace_uid": workspace_uid, "document_id": document_id, "body": body},
+    )
+    return await as_library.replace_text(ctx, workspace_uid, document_id, body)
+
+
+@mcp.tool(title="A/S 자료실 문서 사용 중지·재개", annotations=_CHANGE)
+async def as_library_set_retired(
+    workspace_uid: str,
+    document_id: str,
+    retired: bool,
+    confirmation_token: str,
+) -> dict:
+    """retired=True 면 사용 중지(답의 근거에서 바로 빠진다, 문서와 판은 남는다), False 면 다시 사용.
+    틀린 문서를 당장 빼야 할 때 쓴다 — 지우지 않아 되돌릴 수 있다. A/S 관리자 · 고객 상담 관리자만."""
+    ctx = await _confirmed(
+        "as_library_set_retired", confirmation_token,
+        {"workspace_uid": workspace_uid, "document_id": document_id, "retired": retired},
+    )
+    return await as_library.set_retired(ctx, workspace_uid, document_id, retired)
+
+
+@mcp.tool(title="A/S 자료실 문서 삭제", annotations=_CHANGE)
+async def as_library_delete(
+    workspace_uid: str,
+    document_id: str,
+    confirmation_token: str,
+) -> dict:
+    """A/S 자료실 문서를 지운다. ⚠️ **되돌릴 수 없다**(모든 판 · 파일 · 챗봇 사본이 지워진다).
+    사용 중지(as_library_set_retired)한 문서만 지울 수 있다. 지우기 전에 문서 이름을 사용자에게 보여 주고 승인받는다.
+    잘못 올린 문서를 치울 때만 쓰고, 잠시 빼는 거라면 사용 중지로 둔다. A/S 관리자 · 고객 상담 관리자만."""
+    ctx = await _confirmed(
+        "as_library_delete", confirmation_token, {"workspace_uid": workspace_uid, "document_id": document_id},
+    )
+    return await as_library.delete_document(ctx, workspace_uid, document_id)
 
 
 @mcp.tool(title="지식 버전 이력", annotations=_READ)
